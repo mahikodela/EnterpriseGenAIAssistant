@@ -9,6 +9,15 @@ from pydantic import BaseModel, Field, ValidationInfo, field_validator
 AccessLevel = Literal["public", "internal", "confidential"]
 
 
+class ParsedSection(BaseModel):
+    """A logical document section produced by a file parser."""
+
+    title: str = Field(min_length=1)
+    heading_path: list[str] = Field(default_factory=list)
+    text: str
+    page: int | None = Field(default=None, ge=1)
+
+
 class Chunk(BaseModel):
     """A single indexed unit of text or structured record."""
 

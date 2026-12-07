@@ -31,8 +31,15 @@ structured_sources:
   - name: company
     type: sqlite
     path: data/raw/structured/company.db
-    access_level: internal
 
-refusal_score_threshold: 0.35
-chunk_size: 512
-chunk_overlap: 64
+structured_access_level: internal
+
+table_descriptions:
+  leave_entitlements: "Annual, sick, and parental leave entitlements by employee grade (1-6)."
+  benefits: "Employee benefits catalog including allowance USD amounts, category, and minimum grade eligibility."
+  it_tickets: "IT helpdesk support ticket records with category, priority, status, opened date, and resolution hours."
+
+summary_row_threshold: 50
+refusal_score_threshold: 0.55
+chunk_size: 384
+chunk_overlap: 48

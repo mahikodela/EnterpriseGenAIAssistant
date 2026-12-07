@@ -1,0 +1,254 @@
+"""Grounded RAG answer generation with citation mapping and refusal logic."""
+
+from __future__ import annotations
+
+import json
+import logging
+import re
+import time
+import uuid
+from pathlib import Path
+from typing import Any, Callable, Protocol, Sequence
+
+from src.config import CorpusConfig, PROJECT_ROOT, get_corpus_config
+from src.retrieval.dense import retrieve as dense_retrieve
+from src.schemas import (
+    AccessLevel,
+    AnswerResponse,
+    Citation,
+    QueryRequest,
+    RetrievedChunk,
+)
+
+logger = logging.getLogger(__name__)
+
+DEFAULT_PROMPT_PATH: Path = PROJECT_ROOT / "prompts" / "answer_v1_baseline.txt"
+INSUFFICIENT_CONTEXT_MESSAGE: str = (
+    "I cannot answer this question because the available knowledge base context "
+    "for your access level does not contain sufficient information."
+)
+
+_CODE_FENCE_RE = re.compile(r"^```(?:json)?\s*\n?(.*?)\n?```$", re.DOTALL | re.IGNORECASE)
+_INLINE_CITE_RE = re.compile(r"\s*\[(\d+)\]")
+
+
+class LLMGenerator(Protocol):
+    """Protocol for an LLM client compatible with LLMClient.generate."""
+
+    def generate(
+        self,
+        prompt: str,
+        *,
+        model: str | None = None,
+        temperature: float = 0.0,
+        response_mime_type: str | None = None,
+        use_cache: bool = True,
+    ) -> str:
+        """Return generated text for a prompt."""
+
+
+RetrieverFn = Callable[[str, int, Sequence[AccessLevel]], list[RetrievedChunk]]
+
+
+def load_prompt_template(path: Path = DEFAULT_PROMPT_PATH) -> str:
+    """Load a versioned prompt template from prompts/."""
+    return path.read_text(encoding="utf-8")
+
+
+def format_context_blocks(retrieved: Sequence[RetrievedChunk]) -> str:
+    """Format retrieved chunks as numbered [1]..[n] context blocks."""
+    blocks: list[str] = []
+    for idx, item in enumerate(retrieved, start=1):
+        chunk = item.chunk
+        meta_parts = [f"source={chunk.source}"]
+        if chunk.section:
+            meta_parts.append(f"section={chunk.section}")
+        if chunk.page is not None:
+            meta_parts.append(f"page={chunk.page}")
+        header = f"[{idx}] ({', '.join(meta_parts)})"
+        blocks.append(f"{header}\n{chunk.text}")
+    return "\n\n".join(blocks)
+
+
+def format_history_block(history: Sequence[dict[str, str]]) -> str:
+    """Format optional conversation history safely inside delimiters."""
+    if not history:
+        return ""
+    lines = ["<conversation_history>"]
+    for turn in history[-6:]:
+        role = str(turn.get("role", "user")).strip()
+        content = str(turn.get("content", "")).strip()
+        if content:
+            lines.append(f"{role}: {content}")
+    lines.append("</conversation_history>\n\n")
+    return "\n".join(lines) if len(lines) > 2 else ""
+
+
+def build_answer_prompt(
+    question: str,
+    retrieved: Sequence[RetrievedChunk],
+    *,
+    history: Sequence[dict[str, str]] = (),
+    template_path: Path = DEFAULT_PROMPT_PATH,
+) -> str:
+    """Populate the versioned answer prompt template safely."""
+    template = load_prompt_template(template_path)
+    return (
+        template.replace("{history_block}", format_history_block(history))
+        .replace("{context}", format_context_blocks(retrieved))
+        .replace("{question}", question)
+    )
+
+
+def parse_llm_json(raw_text: str) -> dict[str, Any]:
+    """Robustly parse JSON returned by the LLM, stripping code fences if present."""
+    cleaned = raw_text.strip()
+    fence_match = _CODE_FENCE_RE.match(cleaned)
+    if fence_match:
+        cleaned = fence_match.group(1).strip()
+
+    try:
+        parsed = json.loads(cleaned)
+    except json.JSONDecodeError:
+        start = cleaned.find("{")
+        end = cleaned.rfind("}")
+        if start == -1 or end == -1 or end <= start:
+            raise
+        parsed = json.loads(cleaned[start : end + 1])
+
+    if not isinstance(parsed, dict):
+        raise ValueError(f"Expected JSON object from LLM, got {type(parsed).__name__}")
+    return parsed
+
+
+def _make_snippet(text: str, max_chars: int = 240) -> str:
+    single_line = " ".join(text.split())
+    if len(single_line) <= max_chars:
+        return single_line
+    return single_line[: max_chars - 3].rstrip() + "..."
+
+
+def _strip_invalid_inline_citations(answer_text: str, valid_indices: set[int]) -> str:
+    def _keep_or_drop(match: re.Match[str]) -> str:
+        num = int(match.group(1))
+        return match.group(0) if num in valid_indices else ""
+
+    return _INLINE_CITE_RE.sub(_keep_or_drop, answer_text).strip()
+
+
+def answer_question(
+    request: QueryRequest,
+    *,
+    corpus_config: CorpusConfig | None = None,
+    retriever: RetrieverFn | None = None,
+    llm: LLMGenerator | None = None,
+    k: int = 5,
+    prompt_path: Path = DEFAULT_PROMPT_PATH,
+    trace_id: str | None = None,
+) -> AnswerResponse:
+    """Execute retrieve -> prompt -> generate -> cite/refuse pipeline."""
+    start = time.perf_counter()
+    active_trace = trace_id or str(uuid.uuid4())
+    cfg = corpus_config if corpus_config is not None else get_corpus_config()
+    allowed_levels = cfg.roles[request.role]
+    active_retriever = retriever if retriever is not None else dense_retrieve
+
+    retrieved = active_retriever(request.question, k, allowed_levels)
+    top_score = max((item.score for item in retrieved), default=0.0)
+    confidence = max(0.0, min(1.0, float(top_score)))
+
+    if not retrieved or top_score < cfg.refusal_score_threshold:
+        reason = (
+            "no_relevant_chunks"
+            if not retrieved
+            else f"top_score {top_score:.4f} below refusal_score_threshold {cfg.refusal_score_threshold:.4f}"
+        )
+        return AnswerResponse(
+            answer=INSUFFICIENT_CONTEXT_MESSAGE,
+            citations=[],
+            refused=True,
+            refusal_reason=reason,
+            confidence=confidence,
+            trace_id=active_trace,
+            latency_ms=round((time.perf_counter() - start) * 1000.0, 2),
+        )
+
+    if llm is None:
+        from src.generation.llm import LLMClient
+
+        llm = LLMClient()
+
+    prompt = build_answer_prompt(
+        request.question,
+        retrieved,
+        history=request.history,
+        template_path=prompt_path,
+    )
+    raw_output = llm.generate(prompt, response_mime_type="application/json")
+
+    try:
+        payload = parse_llm_json(raw_output)
+    except (ValueError, json.JSONDecodeError) as exc:
+        logger.warning("Failed to parse LLM JSON output (trace_id=%s): %s", active_trace, exc)
+        return AnswerResponse(
+            answer=INSUFFICIENT_CONTEXT_MESSAGE,
+            citations=[],
+            refused=True,
+            refusal_reason="invalid_llm_json",
+            confidence=confidence,
+            trace_id=active_trace,
+            latency_ms=round((time.perf_counter() - start) * 1000.0, 2),
+        )
+
+    can_answer = bool(payload.get("can_answer", False))
+    raw_answer = str(payload.get("answer", "")).strip()
+    raw_cited = payload.get("cited") or []
+
+    if not can_answer or not raw_answer:
+        return AnswerResponse(
+            answer=raw_answer or INSUFFICIENT_CONTEXT_MESSAGE,
+            citations=[],
+            refused=True,
+            refusal_reason="insufficient_context",
+            confidence=confidence,
+            trace_id=active_trace,
+            latency_ms=round((time.perf_counter() - start) * 1000.0, 2),
+        )
+
+    allowed_set = set(allowed_levels)
+    citations: list[Citation] = []
+    seen_indices: set[int] = set()
+    if isinstance(raw_cited, list):
+        for raw_idx in raw_cited:
+            if isinstance(raw_idx, bool):
+                continue
+            try:
+                idx = int(raw_idx)
+            except (TypeError, ValueError):
+                continue
+            if idx < 1 or idx > len(retrieved) or idx in seen_indices:
+                continue
+            chunk = retrieved[idx - 1].chunk
+            if chunk.access_level not in allowed_set:
+                continue
+            seen_indices.add(idx)
+            citations.append(
+                Citation(
+                    index=idx,
+                    source=chunk.source,
+                    page=chunk.page,
+                    section=chunk.section,
+                    snippet=_make_snippet(chunk.text),
+                )
+            )
+
+    cleaned_answer = _strip_invalid_inline_citations(raw_answer, seen_indices)
+    return AnswerResponse(
+        answer=cleaned_answer,
+        citations=citations,
+        refused=False,
+        refusal_reason=None,
+        confidence=confidence,
+        trace_id=active_trace,
+        latency_ms=round((time.perf_counter() - start) * 1000.0, 2),
+    )

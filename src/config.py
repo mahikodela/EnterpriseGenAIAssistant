@@ -28,14 +28,38 @@ class EnvConfig(BaseModel):
     JUDGE_MODEL: str = Field(min_length=1)
     EMBED_MODEL: str = Field(min_length=1)
     RERANK_MODEL: str = Field(min_length=1)
+    EMBED_QUERY_INSTRUCTION: str = ""
+    CHROMA_DIR: str = Field(default="chroma_db", min_length=1)
 
-    @field_validator("*", mode="before")
+    @field_validator("CHROMA_DIR", mode="before")
+    @classmethod
+    def default_chroma_dir_if_blank(cls, value: Any) -> Any:
+        """Fallback to default chroma_db if CHROMA_DIR is unset or blank."""
+        if value is None or (isinstance(value, str) and not value.strip()):
+            return "chroma_db"
+        return value
+
+    @field_validator(
+        "GEMINI_API_KEY",
+        "GEN_MODEL",
+        "JUDGE_MODEL",
+        "EMBED_MODEL",
+        "RERANK_MODEL",
+        "CHROMA_DIR",
+        mode="before",
+    )
     @classmethod
     def strip_required_strings(cls, value: Any) -> Any:
         """Strip whitespace so blank environment values fail min_length checks."""
         if isinstance(value, str):
             return value.strip()
         return value
+
+    @property
+    def chroma_path(self) -> Path:
+        """Resolved Path for the Chroma persistent directory."""
+        raw = Path(self.CHROMA_DIR)
+        return raw if raw.is_absolute() else PROJECT_ROOT / raw
 
 
 class RawPathsConfig(BaseModel):
@@ -51,7 +75,7 @@ class StructuredSourceConfig(BaseModel):
     name: str = Field(min_length=1)
     type: Literal["sqlite", "csv"]
     path: str = Field(min_length=1)
-    access_level: AccessLevel = "internal"
+    access_level: AccessLevel | None = None
 
 
 class CorpusConfig(BaseModel):
@@ -62,6 +86,9 @@ class CorpusConfig(BaseModel):
     folder_to_access_level: dict[str, AccessLevel]
     roles: dict[str, list[AccessLevel]]
     structured_sources: list[StructuredSourceConfig] = Field(default_factory=list)
+    structured_access_level: AccessLevel = "internal"
+    table_descriptions: dict[str, str] = Field(default_factory=dict)
+    summary_row_threshold: int = Field(default=50, ge=1)
     refusal_score_threshold: float = Field(ge=0.0, le=1.0)
     chunk_size: int = Field(gt=0)
     chunk_overlap: int = Field(ge=0)
