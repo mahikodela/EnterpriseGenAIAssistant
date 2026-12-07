@@ -1,0 +1,9 @@
+.env
+cache/
+data/processed/
+chroma_db/
+__pycache__/
+*.pyc
+.venv/
+.DS_Store
+eval_results/*.tmp
