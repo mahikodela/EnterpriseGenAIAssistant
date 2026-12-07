@@ -1,0 +1,13 @@
+benefit_id,benefit_name,category,min_grade,annual_allowance_usd,eligibility_notes
+BEN-01,Home Office Equipment Stipend,Workspace,1,1200,"Available upon start date for desk, chair, and monitor."
+BEN-02,Learning & Development Budget,Growth,1,1500,"Covers courses, certifications, books, and conferences."
+BEN-03,Internet & Mobile Connectivity,Workspace,1,900,Monthly reimbursement up to 75 USD per month.
+BEN-04,Health & Dental Plan Subsidy,Health,1,4800,Employer contribution toward medical and dental coverage.
+BEN-05,Wellness & Fitness Allowance,Wellness,1,600,"Gym memberships, fitness apps, or ergonomic classes."
+BEN-06,Coworking Space Pass,Workspace,2,2400,Reimbursable after 90-day onboarding period.
+BEN-07,Mental Health & Counseling Support,Wellness,1,1000,Confidential external therapy and coaching sessions.
+BEN-08,Executive Health Screening,Health,5,2000,Annual preventive diagnostic package for grades 5 and 6.
+BEN-09,Childcare & Family Care Support,Family,2,2500,Eligible for dependents under age 12.
+BEN-10,Retirement Contribution Match,Financial,1,3600,Annual cap on employer retirement matching.
+BEN-11,Sabbatical Travel Grant,Tenure,4,3000,Unlocked after 4 years of continuous service.
+BEN-12,Leadership Coaching Stipend,Growth,4,2200,Approved for managers and staff-level individual contributors.

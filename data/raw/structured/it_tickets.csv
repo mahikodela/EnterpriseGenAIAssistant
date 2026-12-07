@@ -1,0 +1,201 @@
+id,category,priority,status,opened_date,resolution_hours
+IT-0001,Onboarding Setup,P2-High,Closed,2025-05-06,5.6
+IT-0002,Onboarding Setup,P2-High,Closed,2025-10-07,3.4
+IT-0003,Software License,P1-Critical,Resolved,2025-04-30,3.3
+IT-0004,Access & Permissions,P3-Medium,Closed,2025-12-26,28.9
+IT-0005,Hardware,P3-Medium,Resolved,2025-01-04,37.9
+IT-0006,Hardware,P3-Medium,Resolved,2025-03-21,15.0
+IT-0007,VPN & Network,P2-High,Resolved,2025-07-03,15.6
+IT-0008,Security Incident,P2-High,Resolved,2025-08-24,10.6
+IT-0009,Software License,P1-Critical,Resolved,2025-11-18,3.9
+IT-0010,VPN & Network,P3-Medium,Closed,2025-01-24,33.8
+IT-0011,VPN & Network,P4-Low,In Progress,2025-02-21,
+IT-0012,Software License,P2-High,Closed,2025-07-06,4.6
+IT-0013,VPN & Network,P2-High,Resolved,2025-12-16,12.4
+IT-0014,Security Incident,P3-Medium,Closed,2025-05-06,12.9
+IT-0015,Software License,P2-High,In Progress,2025-12-19,
+IT-0016,Security Incident,P2-High,Resolved,2025-01-29,5.7
+IT-0017,Access & Permissions,P4-Low,Resolved,2025-02-03,29.7
+IT-0018,Security Incident,P4-Low,Resolved,2025-12-02,53.9
+IT-0019,Onboarding Setup,P3-Medium,Resolved,2025-05-07,37.3
+IT-0020,Security Incident,P2-High,Closed,2025-10-26,8.4
+IT-0021,Hardware,P4-Low,Resolved,2025-09-10,19.6
+IT-0022,Access & Permissions,P4-Low,Resolved,2025-03-23,78.5
+IT-0023,Software License,P3-Medium,Resolved,2025-11-02,47.8
+IT-0024,Security Incident,P2-High,Closed,2025-01-06,12.9
+IT-0025,Access & Permissions,P3-Medium,Closed,2025-05-17,38.3
+IT-0026,VPN & Network,P2-High,Resolved,2025-08-21,2.1
+IT-0027,Onboarding Setup,P4-Low,Resolved,2025-09-14,76.0
+IT-0028,Security Incident,P4-Low,In Progress,2025-06-02,
+IT-0029,Onboarding Setup,P3-Medium,Resolved,2025-07-11,38.0
+IT-0030,Security Incident,P4-Low,In Progress,2025-01-01,
+IT-0031,Security Incident,P3-Medium,Resolved,2025-07-05,42.9
+IT-0032,VPN & Network,P2-High,Resolved,2025-10-18,17.2
+IT-0033,Access & Permissions,P3-Medium,Closed,2025-09-30,38.2
+IT-0034,Hardware,P3-Medium,Open,2025-03-26,
+IT-0035,VPN & Network,P3-Medium,Closed,2025-04-19,45.0
+IT-0036,Onboarding Setup,P3-Medium,Closed,2025-07-24,47.8
+IT-0037,Onboarding Setup,P3-Medium,In Progress,2025-08-20,
+IT-0038,Access & Permissions,P2-High,Resolved,2025-01-11,11.4
+IT-0039,Hardware,P3-Medium,Resolved,2025-12-29,32.5
+IT-0040,Hardware,P1-Critical,Resolved,2025-06-19,0.9
+IT-0041,Hardware,P2-High,Resolved,2025-10-04,4.1
+IT-0042,Security Incident,P3-Medium,Resolved,2025-08-31,39.9
+IT-0043,Hardware,P2-High,Closed,2025-07-01,8.8
+IT-0044,Software License,P4-Low,Resolved,2025-12-01,94.7
+IT-0045,Access & Permissions,P1-Critical,Closed,2025-02-25,1.9
+IT-0046,Hardware,P3-Medium,Resolved,2025-04-04,17.7
+IT-0047,Hardware,P4-Low,Resolved,2025-10-09,20.2
+IT-0048,Onboarding Setup,P4-Low,Closed,2025-02-17,89.8
+IT-0049,Hardware,P2-High,Resolved,2025-04-20,15.8
+IT-0050,Access & Permissions,P2-High,Resolved,2025-07-19,6.2
+IT-0051,Software License,P2-High,Closed,2025-10-12,12.6
+IT-0052,Software License,P2-High,Resolved,2025-01-30,11.3
+IT-0053,Security Incident,P1-Critical,Resolved,2025-01-26,3.7
+IT-0054,Security Incident,P4-Low,Closed,2025-01-30,92.7
+IT-0055,Access & Permissions,P4-Low,Resolved,2025-02-04,68.7
+IT-0056,Hardware,P3-Medium,Open,2025-10-19,
+IT-0057,Hardware,P3-Medium,Resolved,2025-02-11,23.6
+IT-0058,Security Incident,P3-Medium,Resolved,2025-05-14,14.6
+IT-0059,Onboarding Setup,P3-Medium,Resolved,2025-03-09,34.2
+IT-0060,VPN & Network,P3-Medium,In Progress,2025-02-07,
+IT-0061,Access & Permissions,P3-Medium,Open,2025-02-21,
+IT-0062,Access & Permissions,P3-Medium,Closed,2025-03-09,45.2
+IT-0063,Access & Permissions,P4-Low,Resolved,2025-03-22,48.8
+IT-0064,Security Incident,P3-Medium,Closed,2025-12-01,28.2
+IT-0065,Onboarding Setup,P4-Low,Resolved,2025-12-06,20.7
+IT-0066,Hardware,P2-High,In Progress,2025-10-11,
+IT-0067,Hardware,P2-High,Closed,2025-06-25,5.3
+IT-0068,Onboarding Setup,P4-Low,Closed,2025-05-09,88.0
+IT-0069,Access & Permissions,P2-High,Resolved,2025-05-22,2.7
+IT-0070,VPN & Network,P4-Low,Closed,2025-05-15,25.6
+IT-0071,Software License,P3-Medium,Resolved,2025-01-05,10.7
+IT-0072,Onboarding Setup,P4-Low,Closed,2025-07-09,60.9
+IT-0073,Hardware,P3-Medium,Resolved,2025-07-06,43.8
+IT-0074,Access & Permissions,P4-Low,Resolved,2025-05-08,68.0
+IT-0075,VPN & Network,P4-Low,In Progress,2025-07-28,
+IT-0076,Security Incident,P3-Medium,In Progress,2025-05-02,
+IT-0077,Hardware,P4-Low,Closed,2025-07-31,14.1
+IT-0078,Onboarding Setup,P4-Low,Closed,2025-07-30,79.4
+IT-0079,Onboarding Setup,P4-Low,Resolved,2025-12-26,21.1
+IT-0080,Access & Permissions,P4-Low,Resolved,2025-08-24,41.4
+IT-0081,Hardware,P2-High,Closed,2025-07-24,7.3
+IT-0082,Access & Permissions,P4-Low,Resolved,2025-11-25,54.8
+IT-0083,Onboarding Setup,P4-Low,Closed,2025-01-15,21.7
+IT-0084,VPN & Network,P2-High,Open,2025-05-16,
+IT-0085,Access & Permissions,P2-High,Resolved,2025-06-10,9.0
+IT-0086,Security Incident,P2-High,In Progress,2025-04-08,
+IT-0087,VPN & Network,P1-Critical,Resolved,2025-09-24,5.6
+IT-0088,Security Incident,P3-Medium,Open,2025-12-10,
+IT-0089,Hardware,P3-Medium,Resolved,2025-12-07,44.7
+IT-0090,Security Incident,P3-Medium,Closed,2025-06-03,27.3
+IT-0091,Onboarding Setup,P3-Medium,Resolved,2025-06-01,29.3
+IT-0092,Hardware,P3-Medium,Open,2025-12-13,
+IT-0093,Onboarding Setup,P4-Low,Closed,2025-06-04,46.1
+IT-0094,Access & Permissions,P3-Medium,Resolved,2025-10-24,31.5
+IT-0095,VPN & Network,P3-Medium,Resolved,2025-04-20,27.5
+IT-0096,Onboarding Setup,P2-High,Resolved,2025-09-21,12.6
+IT-0097,Security Incident,P3-Medium,Closed,2025-05-01,34.3
+IT-0098,Hardware,P4-Low,Resolved,2025-01-24,32.6
+IT-0099,Software License,P3-Medium,Closed,2025-08-22,23.4
+IT-0100,Onboarding Setup,P3-Medium,Closed,2025-07-16,26.8
+IT-0101,Hardware,P2-High,Closed,2025-02-24,14.5
+IT-0102,Hardware,P2-High,Open,2025-09-23,
+IT-0103,Software License,P1-Critical,Resolved,2025-03-04,3.0
+IT-0104,Software License,P3-Medium,Open,2025-11-01,
+IT-0105,VPN & Network,P4-Low,In Progress,2025-11-10,
+IT-0106,Onboarding Setup,P4-Low,Resolved,2025-10-08,49.5
+IT-0107,Hardware,P3-Medium,Resolved,2025-05-13,37.6
+IT-0108,Onboarding Setup,P2-High,Closed,2025-09-06,12.0
+IT-0109,VPN & Network,P3-Medium,Closed,2025-05-01,17.4
+IT-0110,VPN & Network,P4-Low,Resolved,2025-03-19,31.4
+IT-0111,Onboarding Setup,P2-High,Resolved,2025-08-01,8.5
+IT-0112,Security Incident,P3-Medium,Resolved,2025-08-04,22.4
+IT-0113,Security Incident,P4-Low,Resolved,2025-10-22,44.0
+IT-0114,Access & Permissions,P4-Low,Resolved,2025-07-19,83.7
+IT-0115,Software License,P3-Medium,Closed,2025-11-05,43.7
+IT-0116,Software License,P2-High,Resolved,2025-01-15,8.2
+IT-0117,Onboarding Setup,P3-Medium,Resolved,2025-03-26,41.3
+IT-0118,Hardware,P4-Low,Closed,2025-07-21,61.7
+IT-0119,Onboarding Setup,P1-Critical,Closed,2025-03-11,5.3
+IT-0120,Hardware,P1-Critical,Resolved,2025-04-19,3.0
+IT-0121,VPN & Network,P4-Low,Resolved,2025-08-04,33.2
+IT-0122,Access & Permissions,P3-Medium,Closed,2025-01-27,48.0
+IT-0123,VPN & Network,P2-High,Resolved,2025-11-30,2.6
+IT-0124,Access & Permissions,P4-Low,Resolved,2025-01-11,64.2
+IT-0125,Hardware,P2-High,Closed,2025-10-16,17.2
+IT-0126,Software License,P3-Medium,Closed,2025-03-27,31.4
+IT-0127,Onboarding Setup,P3-Medium,Closed,2025-03-25,46.5
+IT-0128,Access & Permissions,P3-Medium,In Progress,2025-10-22,
+IT-0129,Onboarding Setup,P4-Low,Resolved,2025-04-12,18.4
+IT-0130,Onboarding Setup,P4-Low,Resolved,2025-12-23,76.9
+IT-0131,Onboarding Setup,P3-Medium,Resolved,2025-10-17,38.9
+IT-0132,VPN & Network,P3-Medium,Closed,2025-02-05,27.3
+IT-0133,VPN & Network,P1-Critical,Resolved,2025-09-08,1.1
+IT-0134,VPN & Network,P3-Medium,Closed,2025-12-29,12.4
+IT-0135,Hardware,P3-Medium,Open,2025-05-19,
+IT-0136,Security Incident,P4-Low,Closed,2025-09-05,51.0
+IT-0137,Onboarding Setup,P3-Medium,Resolved,2025-05-06,40.9
+IT-0138,Access & Permissions,P2-High,Resolved,2025-08-26,11.1
+IT-0139,Onboarding Setup,P3-Medium,Resolved,2025-06-16,13.6
+IT-0140,Hardware,P3-Medium,Resolved,2025-05-24,43.0
+IT-0141,Onboarding Setup,P4-Low,Closed,2025-09-22,91.6
+IT-0142,Access & Permissions,P2-High,Resolved,2025-10-12,14.1
+IT-0143,Onboarding Setup,P3-Medium,Closed,2025-08-18,39.3
+IT-0144,Access & Permissions,P2-High,Resolved,2025-05-05,6.9
+IT-0145,Security Incident,P3-Medium,Closed,2025-06-26,23.9
+IT-0146,Onboarding Setup,P3-Medium,Resolved,2025-08-21,17.4
+IT-0147,VPN & Network,P2-High,Closed,2025-06-11,3.9
+IT-0148,Security Incident,P4-Low,Closed,2025-04-09,30.2
+IT-0149,Software License,P2-High,Closed,2025-09-26,11.5
+IT-0150,Access & Permissions,P4-Low,Resolved,2025-07-04,27.1
+IT-0151,Access & Permissions,P3-Medium,Resolved,2025-01-24,46.9
+IT-0152,Security Incident,P2-High,Open,2025-11-23,
+IT-0153,Software License,P2-High,Resolved,2025-05-26,9.5
+IT-0154,Software License,P3-Medium,Open,2025-05-10,
+IT-0155,Software License,P2-High,Resolved,2025-09-09,3.2
+IT-0156,Onboarding Setup,P3-Medium,Resolved,2025-10-16,45.9
+IT-0157,Access & Permissions,P4-Low,Resolved,2025-08-02,62.9
+IT-0158,Security Incident,P2-High,Closed,2025-08-19,16.5
+IT-0159,VPN & Network,P4-Low,Open,2025-06-06,
+IT-0160,Security Incident,P3-Medium,Closed,2025-02-20,45.8
+IT-0161,Hardware,P3-Medium,Resolved,2025-02-11,12.6
+IT-0162,Hardware,P3-Medium,Resolved,2025-07-29,24.9
+IT-0163,Security Incident,P3-Medium,Resolved,2025-05-28,35.7
+IT-0164,Onboarding Setup,P4-Low,Resolved,2025-04-30,89.6
+IT-0165,Onboarding Setup,P3-Medium,Closed,2025-04-12,23.9
+IT-0166,Security Incident,P2-High,Resolved,2025-05-17,15.2
+IT-0167,Access & Permissions,P1-Critical,Closed,2025-11-01,4.6
+IT-0168,Security Incident,P4-Low,Resolved,2025-08-28,69.8
+IT-0169,Onboarding Setup,P3-Medium,Resolved,2025-10-04,26.7
+IT-0170,Access & Permissions,P3-Medium,In Progress,2025-06-15,
+IT-0171,Security Incident,P2-High,Resolved,2025-12-12,15.4
+IT-0172,Security Incident,P3-Medium,Resolved,2025-12-11,40.5
+IT-0173,Security Incident,P1-Critical,Closed,2025-08-29,3.4
+IT-0174,Software License,P4-Low,Resolved,2025-10-27,48.6
+IT-0175,Software License,P4-Low,Resolved,2025-07-29,40.0
+IT-0176,Onboarding Setup,P2-High,Resolved,2025-07-30,13.1
+IT-0177,VPN & Network,P3-Medium,Resolved,2025-10-09,7.5
+IT-0178,Access & Permissions,P3-Medium,Resolved,2025-07-26,42.3
+IT-0179,Access & Permissions,P3-Medium,Closed,2025-07-31,8.3
+IT-0180,Security Incident,P3-Medium,Closed,2025-11-17,24.6
+IT-0181,Access & Permissions,P2-High,Closed,2025-05-28,9.0
+IT-0182,Onboarding Setup,P3-Medium,Resolved,2025-11-19,31.6
+IT-0183,Hardware,P3-Medium,Resolved,2025-01-08,29.2
+IT-0184,Access & Permissions,P2-High,Closed,2025-02-28,9.4
+IT-0185,Access & Permissions,P3-Medium,Resolved,2025-05-30,27.4
+IT-0186,VPN & Network,P3-Medium,Resolved,2025-08-30,16.2
+IT-0187,Security Incident,P2-High,Resolved,2025-11-03,10.1
+IT-0188,Hardware,P4-Low,Resolved,2025-08-01,40.5
+IT-0189,Security Incident,P2-High,Resolved,2025-06-02,15.4
+IT-0190,Security Incident,P4-Low,Resolved,2025-03-18,49.5
+IT-0191,Software License,P3-Medium,Closed,2025-10-06,21.8
+IT-0192,VPN & Network,P4-Low,Open,2025-05-03,
+IT-0193,Security Incident,P3-Medium,In Progress,2025-07-30,
+IT-0194,Access & Permissions,P3-Medium,Resolved,2025-07-15,22.2
+IT-0195,Onboarding Setup,P4-Low,Closed,2025-03-19,53.6
+IT-0196,Access & Permissions,P2-High,Open,2025-06-19,
+IT-0197,Access & Permissions,P4-Low,Resolved,2025-09-27,88.5
+IT-0198,Access & Permissions,P3-Medium,Resolved,2025-12-02,46.7
+IT-0199,Access & Permissions,P3-Medium,Open,2025-06-23,
+IT-0200,Security Incident,P3-Medium,Closed,2025-06-18,41.8

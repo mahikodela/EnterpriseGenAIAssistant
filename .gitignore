@@ -1,9 +1,11 @@
 .env
 cache/
 data/processed/
+data/raw/unstructured/
 chroma_db/
 __pycache__/
 *.pyc
 .venv/
 .DS_Store
 eval_results/*.tmp
+.pytest_cache/

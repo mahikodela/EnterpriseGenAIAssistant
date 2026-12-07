@@ -1,0 +1,38 @@
+corpus_name: gitlab_handbook
+
+raw_paths:
+  unstructured:
+    - data/raw/unstructured/people-group
+    - data/raw/unstructured/security
+    - data/raw/unstructured/engineering
+    - data/raw/unstructured/onboarding
+  structured:
+    - data/raw/structured
+
+folder_to_access_level:
+  data/raw/unstructured/people-group: confidential
+  data/raw/unstructured/security: confidential
+  data/raw/unstructured/engineering: internal
+  data/raw/unstructured/onboarding: public
+
+roles:
+  employee:
+    - public
+    - internal
+  manager:
+    - public
+    - internal
+  hr_admin:
+    - public
+    - internal
+    - confidential
+
+structured_sources:
+  - name: company
+    type: sqlite
+    path: data/raw/structured/company.db
+    access_level: internal
+
+refusal_score_threshold: 0.35
+chunk_size: 512
+chunk_overlap: 64
