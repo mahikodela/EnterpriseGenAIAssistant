@@ -30,6 +30,9 @@ class EnvConfig(BaseModel):
     RERANK_MODEL: str = Field(min_length=1)
     EMBED_QUERY_INSTRUCTION: str = ""
     CHROMA_DIR: str = Field(default="chroma_db", min_length=1)
+    AUTH_SECRET: str = Field(min_length=32)
+    AUTH_DB_PATH: str = Field(default="data/processed/auth.db", min_length=1)
+    UI_ORIGIN: str = Field(default="http://localhost:8501", min_length=1)
 
     @field_validator("CHROMA_DIR", mode="before")
     @classmethod
@@ -39,6 +42,22 @@ class EnvConfig(BaseModel):
             return "chroma_db"
         return value
 
+    @field_validator("AUTH_DB_PATH", mode="before")
+    @classmethod
+    def default_auth_db_path_if_blank(cls, value: Any) -> Any:
+        """Fallback to default data/processed/auth.db if AUTH_DB_PATH is blank."""
+        if value is None or (isinstance(value, str) and not value.strip()):
+            return "data/processed/auth.db"
+        return value
+
+    @field_validator("UI_ORIGIN", mode="before")
+    @classmethod
+    def default_ui_origin_if_blank(cls, value: Any) -> Any:
+        """Fallback to default Streamlit local origin if UI_ORIGIN is blank."""
+        if value is None or (isinstance(value, str) and not value.strip()):
+            return "http://localhost:8501"
+        return value
+
     @field_validator(
         "GEMINI_API_KEY",
         "GEN_MODEL",
@@ -46,6 +65,9 @@ class EnvConfig(BaseModel):
         "EMBED_MODEL",
         "RERANK_MODEL",
         "CHROMA_DIR",
+        "AUTH_SECRET",
+        "AUTH_DB_PATH",
+        "UI_ORIGIN",
         mode="before",
     )
     @classmethod
@@ -59,6 +81,12 @@ class EnvConfig(BaseModel):
     def chroma_path(self) -> Path:
         """Resolved Path for the Chroma persistent directory."""
         raw = Path(self.CHROMA_DIR)
+        return raw if raw.is_absolute() else PROJECT_ROOT / raw
+
+    @property
+    def auth_db_path(self) -> Path:
+        """Resolved Path for the SQLite user authentication database."""
+        raw = Path(self.AUTH_DB_PATH)
         return raw if raw.is_absolute() else PROJECT_ROOT / raw
 
 
@@ -78,6 +106,21 @@ class StructuredSourceConfig(BaseModel):
     access_level: AccessLevel | None = None
 
 
+class DemoUserConfig(BaseModel):
+    """Demo account definition loaded from corpus.yaml."""
+
+    username: str = Field(min_length=1)
+    password: str = Field(min_length=1)
+    role: str = Field(min_length=1)
+
+
+_ACCESS_LEVEL_RANK: dict[AccessLevel, int] = {
+    "public": 0,
+    "internal": 1,
+    "confidential": 2,
+}
+
+
 class CorpusConfig(BaseModel):
     """Validated corpus configuration loaded from corpus.yaml."""
 
@@ -85,6 +128,7 @@ class CorpusConfig(BaseModel):
     raw_paths: RawPathsConfig
     folder_to_access_level: dict[str, AccessLevel]
     roles: dict[str, list[AccessLevel]]
+    demo_users: list[DemoUserConfig] = Field(default_factory=list)
     structured_sources: list[StructuredSourceConfig] = Field(default_factory=list)
     structured_access_level: AccessLevel = "internal"
     table_descriptions: dict[str, str] = Field(default_factory=dict)
@@ -119,12 +163,36 @@ class CorpusConfig(BaseModel):
 
     @model_validator(mode="after")
     def validate_chunking(self) -> CorpusConfig:
-        """Ensure chunk_overlap is strictly smaller than chunk_size."""
+        """Ensure chunk_overlap < chunk_size and demo_users reference valid roles."""
         if self.chunk_overlap >= self.chunk_size:
             raise ValueError(
                 f"chunk_overlap ({self.chunk_overlap}) must be less than chunk_size ({self.chunk_size})"
             )
+        seen_users: set[str] = set()
+        for demo_user in self.demo_users:
+            if demo_user.username in seen_users:
+                raise ValueError(f"Duplicate demo user username {demo_user.username!r}")
+            seen_users.add(demo_user.username)
+            if demo_user.role not in self.roles:
+                allowed = ", ".join(sorted(self.roles))
+                raise ValueError(
+                    f"Demo user {demo_user.username!r} references unknown role "
+                    f"{demo_user.role!r}. Expected one of: {allowed}"
+                )
         return self
+
+    def lowest_privilege_role(self) -> str:
+        """Return the role with the smallest set of allowed access levels (tie-break by role name)."""
+        ranked = [
+            (
+                len(set(levels)),
+                max(_ACCESS_LEVEL_RANK[lvl] for lvl in levels),
+                role_name,
+            )
+            for role_name, levels in self.roles.items()
+        ]
+        ranked.sort()
+        return ranked[0][2]
 
     @property
     def golden_dir(self) -> Path:

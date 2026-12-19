@@ -112,7 +112,14 @@ def test_corpus_config_rejects_empty_roles(tmp_path: Path) -> None:
 def test_load_env_config_from_file_and_env_override(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    for key in ("GEMINI_API_KEY", "GEN_MODEL", "JUDGE_MODEL", "EMBED_MODEL", "RERANK_MODEL"):
+    for key in (
+        "GEMINI_API_KEY",
+        "GEN_MODEL",
+        "JUDGE_MODEL",
+        "EMBED_MODEL",
+        "RERANK_MODEL",
+        "AUTH_SECRET",
+    ):
         monkeypatch.delenv(key, raising=False)
 
     env_file = tmp_path / ".env"
@@ -124,6 +131,7 @@ def test_load_env_config_from_file_and_env_override(
                 "JUDGE_MODEL=test-judge",
                 "EMBED_MODEL=test-embed",
                 "RERANK_MODEL=test-rerank",
+                "AUTH_SECRET=test-only-auth-secret-32-bytes-minimum",
             ]
         ),
         encoding="utf-8",
@@ -138,10 +146,17 @@ def test_load_env_config_from_file_and_env_override(
     assert cfg_overridden.GEN_MODEL == "override-gen"
 
 
-def test_load_env_config_requires_non_empty_values(
+def test_load_env_config_requires_non_empty_values_and_auth_secret_len(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    for key in ("GEMINI_API_KEY", "GEN_MODEL", "JUDGE_MODEL", "EMBED_MODEL", "RERANK_MODEL"):
+    for key in (
+        "GEMINI_API_KEY",
+        "GEN_MODEL",
+        "JUDGE_MODEL",
+        "EMBED_MODEL",
+        "RERANK_MODEL",
+        "AUTH_SECRET",
+    ):
         monkeypatch.delenv(key, raising=False)
 
     env_file = tmp_path / ".env"
@@ -149,6 +164,23 @@ def test_load_env_config_requires_non_empty_values(
 
     with pytest.raises(ValidationError):
         load_env_config(env_file)
+
+    short_secret_env = tmp_path / ".short.env"
+    short_secret_env.write_text(
+        "\n".join(
+            [
+                "GEMINI_API_KEY=test-key",
+                "GEN_MODEL=test-gen",
+                "JUDGE_MODEL=test-judge",
+                "EMBED_MODEL=test-embed",
+                "RERANK_MODEL=test-rerank",
+                "AUTH_SECRET=too-short",
+            ]
+        ),
+        encoding="utf-8",
+    )
+    with pytest.raises(ValidationError):
+        load_env_config(short_secret_env)
 
 
 def test_get_corpus_config_respects_env_override(

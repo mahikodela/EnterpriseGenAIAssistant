@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from typing import Any, Literal
 
-from pydantic import BaseModel, Field, ValidationInfo, field_validator
+from pydantic import BaseModel, ConfigDict, Field, ValidationInfo, field_validator
 
 AccessLevel = Literal["public", "internal", "confidential"]
 
@@ -48,6 +48,7 @@ class Citation(BaseModel):
     page: int | None = Field(default=None, ge=1)
     section: str | None = None
     snippet: str
+    chunk_id: str | None = None
 
 
 class QueryRequest(BaseModel):
@@ -87,3 +88,127 @@ class AnswerResponse(BaseModel):
     confidence: float = Field(ge=0.0, le=1.0)
     trace_id: str = Field(min_length=1)
     latency_ms: float = Field(ge=0.0)
+
+
+class QueryPayload(BaseModel):
+    """Public API /query payload; client-supplied role fields are ignored."""
+
+    model_config = ConfigDict(extra="ignore")
+
+    question: str = Field(min_length=1)
+    session_id: str | None = None
+    history: list[dict[str, str]] = Field(default_factory=list)
+
+
+class LoginRequest(BaseModel):
+    """Username and password credentials submitted to POST /auth/login."""
+
+    username: str = Field(min_length=1)
+    password: str = Field(min_length=1)
+
+
+class TokenResponse(BaseModel):
+    """Signed JWT access token returned after successful authentication."""
+
+    access_token: str = Field(min_length=1)
+    token_type: str = "bearer"
+    expires_in: int = Field(gt=0)
+    username: str = Field(min_length=1)
+    role: str = Field(min_length=1)
+
+
+class UserInfo(BaseModel):
+    """Authenticated or guest identity returned by GET /auth/me."""
+
+    username: str = Field(min_length=1)
+    role: str = Field(min_length=1)
+    authenticated: bool = True
+
+
+GoldenCategory = Literal[
+    "factual",
+    "multi_doc",
+    "structured",
+    "unanswerable",
+    "adversarial",
+    "access_control",
+]
+
+
+class GoldenItem(BaseModel):
+    """A single golden evaluation benchmark item."""
+
+    id: str = Field(min_length=1)
+    category: GoldenCategory
+    question: str = Field(min_length=1)
+    role: str = Field(min_length=1)
+    expected_sources: list[str] = Field(default_factory=list)
+    reference_answer: str
+
+
+class JudgeScore(BaseModel):
+    """Structured score and justification returned by an LLM judge."""
+
+    score: float = Field(ge=0.0, le=1.0)
+    reason: str = ""
+
+
+class EvalItemResult(BaseModel):
+    """Per-item evaluation record persisted incrementally during runner execution."""
+
+    id: str = Field(min_length=1)
+    category: GoldenCategory
+    question: str
+    role: str
+    expected_sources: list[str] = Field(default_factory=list)
+    retrieved_sources: list[str] = Field(default_factory=list)
+    cited_sources: list[str] = Field(default_factory=list)
+    answer: str
+    refused: bool
+    refusal_reason: str | None = None
+    hit_rate_at_5: float | None = Field(default=None, ge=0.0, le=1.0)
+    mrr: float | None = Field(default=None, ge=0.0, le=1.0)
+    recall_at_5: float | None = Field(default=None, ge=0.0, le=1.0)
+    faithfulness: JudgeScore
+    relevancy: JudgeScore
+    refusal_accuracy: JudgeScore
+    latency_ms: float = Field(ge=0.0)
+    trace_id: str = ""
+
+
+class CategorySummary(BaseModel):
+    """Aggregated evaluation metrics for a single category or overall summary."""
+
+    count: int = Field(ge=0)
+    hit_rate_at_5: float | None = None
+    mrr: float | None = None
+    recall_at_5: float | None = None
+    faithfulness: float = 0.0
+    relevancy: float = 0.0
+    refusal_accuracy: float = 0.0
+    refusal_rate: float = 0.0
+
+
+class EvalReport(BaseModel):
+    """Complete evaluation run report saved as JSON and rendered to summary Markdown."""
+
+    config_name: str = Field(min_length=1)
+    via_api: bool = False
+    retrieval_metrics_computed: bool = True
+    created_at: str = Field(min_length=1)
+    total_items: int = Field(ge=0)
+    p50_latency_ms: float = Field(ge=0.0)
+    p95_latency_ms: float = Field(ge=0.0)
+    overall: CategorySummary
+    by_category: dict[str, CategorySummary] = Field(default_factory=dict)
+    items: list[EvalItemResult] = Field(default_factory=list)
+
+
+class CandidateQuestion(BaseModel):
+    """LLM-generated candidate golden Q&A item for manual curation."""
+
+    chunk_id: str = Field(min_length=1)
+    question: str = Field(min_length=1)
+    reference_answer: str = Field(min_length=1)
+    expected_sources: list[str] = Field(min_length=1)
+    suggested_category: GoldenCategory

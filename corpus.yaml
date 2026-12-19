@@ -27,6 +27,18 @@ roles:
     - internal
     - confidential
 
+# Fake demo credentials for local testing only; change or remove before deployment.
+demo_users:
+  - username: employee_demo
+    password: Employee@123
+    role: employee
+  - username: manager_demo
+    password: Manager@123
+    role: manager
+  - username: hr_demo
+    password: HrAdmin@123
+    role: hr_admin
+
 structured_sources:
   - name: company
     type: sqlite

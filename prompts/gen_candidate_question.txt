@@ -1,0 +1,16 @@
+You are helping build a golden evaluation dataset for an enterprise knowledge-base assistant.
+
+Given the single knowledge-base chunk below, propose ONE clear, realistic user question that can be answered directly from this chunk alone, along with a concise reference answer grounded only in the chunk.
+
+Rules:
+1. Choose "suggested_category" from ONLY: "factual", "multi_doc", or "structured". Use "structured" if the chunk represents a tabular record card; otherwise use "factual".
+2. "expected_sources" must be a single-element list containing the exact Source value shown below.
+3. Output ONLY a valid JSON object matching this exact schema:
+{"question": "<user question>", "reference_answer": "<concise grounded answer>", "expected_sources": ["{source}"], "suggested_category": "<factual|multi_doc|structured>"}
+
+Source: {source}
+Document Type: {doc_type}
+Chunk Text:
+<chunk>
+{chunk_text}
+</chunk>

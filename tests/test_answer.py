@@ -233,3 +233,28 @@ def test_public_role_never_receives_confidential_citation(tmp_path: Path) -> Non
     assert all("salary.md" not in c.source for c in resp.citations)
     assert all("bonus tiers" not in p.lower() for p in llm.prompts)
     assert all("salary.md" not in p.lower() for p in llm.prompts)
+
+
+def test_citation_populates_chunk_id() -> None:
+    cfg = _make_corpus_config(threshold=0.35)
+    llm = _MockLLM(
+        json.dumps(
+            {
+                "answer": "New hires get a buddy [1].",
+                "cited": [1],
+                "can_answer": True,
+            }
+        )
+    )
+    req = QueryRequest.model_validate(
+        {"question": "Who helps new hires?", "role": "public_only"},
+        context={"corpus_config": cfg},
+    )
+    resp = answer_question(
+        req,
+        corpus_config=cfg,
+        retriever=lambda q, k, lvls: _sample_retrieved("public", 0.90),
+        llm=llm,
+    )
+    assert len(resp.citations) == 1
+    assert resp.citations[0].chunk_id == "c1"

@@ -239,6 +239,7 @@ def answer_question(
                     page=chunk.page,
                     section=chunk.section,
                     snippet=_make_snippet(chunk.text),
+                    chunk_id=chunk.id,
                 )
             )
 

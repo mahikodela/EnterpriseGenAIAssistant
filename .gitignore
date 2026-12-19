@@ -9,3 +9,4 @@ __pycache__/
 .DS_Store
 eval_results/*.tmp
 .pytest_cache/
+eval_results/*.partial.jsonl

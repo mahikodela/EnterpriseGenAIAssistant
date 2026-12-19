@@ -1,4 +1,4 @@
-"""Streamlit chat UI for the Enterprise Knowledge Assistant."""
+"""Streamlit chat UI with JWT authentication for the Enterprise Knowledge Assistant."""
 
 from __future__ import annotations
 
@@ -10,37 +10,71 @@ import httpx
 import streamlit as st
 
 API_BASE_URL: str = os.getenv("API_BASE_URL", "http://localhost:8000").rstrip("/")
+QUERY_TIMEOUT_SECONDS: float = 120.0
 
 
-def fetch_roles(base_url: str = API_BASE_URL) -> dict[str, list[str]]:
-    """Fetch configured roles and their access levels from GET /roles."""
-    response = httpx.get(f"{base_url}/roles", timeout=10.0)
+@st.cache_resource(show_spinner=False)
+def warm_up_backend(base_url: str) -> bool:
+    """Ping /health and run a zero-LLM-cost retrieval warm-up once at UI startup."""
+    try:
+        health = httpx.get(f"{base_url}/health", timeout=10.0)
+        health.raise_for_status()
+        # Warm embedding model + vector store inside API without triggering LLM generation
+        httpx.post(
+            f"{base_url}/query",
+            json={"question": "__startup_warmup_probe__"},
+            timeout=30.0,
+        )
+        return True
+    except Exception:  # noqa: BLE001 — warm-up should never block UI rendering
+        return False
+
+
+def fetch_auth_me(
+    base_url: str = API_BASE_URL, auth_token: str | None = None
+) -> dict[str, Any]:
+    """Fetch current identity and role from GET /auth/me."""
+    headers = {"Authorization": f"Bearer {auth_token}"} if auth_token else {}
+    response = httpx.get(f"{base_url}/auth/me", headers=headers, timeout=10.0)
     response.raise_for_status()
-    payload = response.json()
-    roles = payload.get("roles", {})
-    if not isinstance(roles, dict) or not roles:
-        raise ValueError("API /roles returned an empty or invalid role mapping.")
-    return {str(k): [str(lvl) for lvl in v] for k, v in roles.items()}
+    return dict(response.json())
+
+
+def login_user(
+    *, base_url: str, username: str, password: str
+) -> dict[str, Any]:
+    """Authenticate against POST /auth/login and return TokenResponse JSON."""
+    response = httpx.post(
+        f"{base_url}/auth/login",
+        json={"username": username, "password": password},
+        timeout=15.0,
+    )
+    response.raise_for_status()
+    return dict(response.json())
 
 
 def submit_query(
     *,
     base_url: str,
     question: str,
-    role: str,
     session_id: str,
     history: list[dict[str, str]],
+    auth_token: str | None = None,
 ) -> dict[str, Any]:
-    """Send a question to POST /query and return the JSON AnswerResponse."""
+    """Send a question to POST /query with optional Bearer token."""
+    headers: dict[str, str] = {}
+    if auth_token:
+        headers["Authorization"] = f"Bearer {auth_token}"
+
     response = httpx.post(
         f"{base_url}/query",
+        headers=headers,
         json={
             "question": question,
-            "role": role,
             "session_id": session_id,
             "history": history,
         },
-        timeout=60.0,
+        timeout=QUERY_TIMEOUT_SECONDS,
     )
     response.raise_for_status()
     return dict(response.json())
@@ -86,6 +120,12 @@ def render_assistant_message(message: dict[str, Any]) -> None:
             st.markdown(f"**Snippet:**\n> {cite.get('snippet', '')}")
 
 
+def _clear_auth_state() -> None:
+    st.session_state.auth_token = None
+    st.session_state.auth_username = None
+    st.session_state.auth_role = None
+
+
 def main() -> None:
     """Run the Streamlit chat interface."""
     st.set_page_config(page_title="Enterprise Knowledge Assistant", layout="centered")
@@ -95,25 +135,74 @@ def main() -> None:
         st.session_state.session_id = str(uuid.uuid4())
     if "messages" not in st.session_state:
         st.session_state.messages = []
+    if "auth_token" not in st.session_state:
+        _clear_auth_state()
 
-    roles_map: dict[str, list[str]] = {}
+    warm_up_backend(API_BASE_URL)
+
     backend_error: str | None = None
+    me_info: dict[str, Any] | None = None
     try:
-        roles_map = fetch_roles(API_BASE_URL)
-    except Exception as exc:  # noqa: BLE001 — display friendly UI banner on backend outage
+        me_info = fetch_auth_me(API_BASE_URL, st.session_state.auth_token)
+    except httpx.HTTPStatusError as exc:
+        if exc.response.status_code == 401 and st.session_state.auth_token:
+            _clear_auth_state()
+            st.sidebar.warning("Session expired or invalid. Please log in again.")
+            try:
+                me_info = fetch_auth_me(API_BASE_URL, None)
+            except Exception as inner_exc:  # noqa: BLE001
+                backend_error = f"Unable to connect to API at {API_BASE_URL}: {inner_exc}"
+        else:
+            backend_error = f"API error ({exc.response.status_code}): {exc.response.text}"
+    except Exception as exc:  # noqa: BLE001
         backend_error = f"Unable to connect to API at {API_BASE_URL}: {exc}"
 
     with st.sidebar:
-        st.header("Session Settings")
+        st.header("Authentication")
         if backend_error:
             st.error(backend_error)
-            selected_role = ""
+        elif me_info and me_info.get("authenticated"):
+            st.success(f"Signed in as **{me_info['username']}**")
+            st.markdown(f"**Current role:** `{me_info['role']}`")
+            if st.button("Logout"):
+                _clear_auth_state()
+                st.rerun()
         else:
-            role_names = list(roles_map.keys())
-            selected_role = st.selectbox("Role", options=role_names, index=0)
-            allowed = ", ".join(roles_map.get(selected_role, []))
-            st.caption(f"Allowed access levels: `{allowed}`")
+            guest_role = me_info["role"] if me_info else "guest"
+            st.info("Guest (limited access)")
+            st.markdown(f"**Current role:** `{guest_role}`")
+            with st.form("login_form"):
+                username = st.text_input("Username")
+                password = st.text_input("Password", type="password")
+                submitted = st.form_submit_button("Login")
+            if submitted:
+                if not username.strip() or not password:
+                    st.error("Enter both username and password.")
+                else:
+                    try:
+                        token_data = login_user(
+                            base_url=API_BASE_URL,
+                            username=username.strip(),
+                            password=password,
+                        )
+                    except httpx.HTTPStatusError as exc:
+                        if exc.response.status_code == 429:
+                            retry_after = exc.response.headers.get("Retry-After")
+                            suffix = f" Retry after {retry_after}s." if retry_after else ""
+                            st.error(f"Too many failed login attempts.{suffix}")
+                        elif exc.response.status_code == 401:
+                            st.error("Invalid username or password.")
+                        else:
+                            st.error(f"Login failed ({exc.response.status_code}).")
+                    except Exception as exc:  # noqa: BLE001
+                        st.error(f"Login request failed: {exc}")
+                    else:
+                        st.session_state.auth_token = token_data["access_token"]
+                        st.session_state.auth_username = token_data["username"]
+                        st.session_state.auth_role = token_data["role"]
+                        st.rerun()
 
+        st.divider()
         if st.button("Clear chat"):
             st.session_state.messages = []
             st.session_state.session_id = str(uuid.uuid4())
@@ -128,7 +217,7 @@ def main() -> None:
 
     prompt = st.chat_input(
         "Ask a question about the knowledge base...",
-        disabled=bool(backend_error or not selected_role),
+        disabled=bool(backend_error),
     )
     if not prompt:
         return
@@ -148,11 +237,20 @@ def main() -> None:
                 result = submit_query(
                     base_url=API_BASE_URL,
                     question=prompt,
-                    role=selected_role,
                     session_id=st.session_state.session_id,
                     history=history_payload,
+                    auth_token=st.session_state.auth_token,
                 )
-            except Exception as exc:  # noqa: BLE001 — show request errors in chat
+            except httpx.HTTPStatusError as exc:
+                if exc.response.status_code == 401 and st.session_state.auth_token:
+                    _clear_auth_state()
+                    st.error("Session expired. Please log in again.")
+                elif exc.response.status_code == 429:
+                    st.error("Too many requests. Please wait and try again.")
+                else:
+                    st.error(f"Request failed ({exc.response.status_code}).")
+                return
+            except Exception as exc:  # noqa: BLE001
                 st.error(f"Request failed: {exc}")
                 return
 
