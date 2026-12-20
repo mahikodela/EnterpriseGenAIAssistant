@@ -11,7 +11,7 @@ from pathlib import Path
 from typing import Any, Callable, Protocol, Sequence
 
 from src.config import CorpusConfig, PROJECT_ROOT, get_corpus_config
-from src.guardrails.input import BLOCKED_INPUT_MESSAGE, check_input
+from src.guardrails.input import BLOCKED_INPUT_MESSAGE, check_input, redact_pii
 from src.guardrails.output import check_output
 from src.retrieval.dense import retrieve as dense_retrieve
 from src.schemas import (
@@ -190,6 +190,61 @@ def _classify_llm_failure(exc: Exception) -> tuple[str, str]:
     )
 
 
+def _summarize_retrieved_chunks(retrieved: Sequence[RetrievedChunk]) -> list[dict[str, Any]]:
+    records: list[dict[str, Any]] = []
+    for item in retrieved:
+        meta = item.chunk.metadata
+        entry: dict[str, Any] = {
+            "chunk_id": item.chunk.id,
+            "source": item.chunk.source,
+            "access_level": item.chunk.access_level,
+            "retriever": item.retriever,
+            "score": round(float(item.score), 6),
+        }
+        if meta.get("dense_score") is not None:
+            entry["dense_score"] = round(float(meta["dense_score"]), 6)
+        if meta.get("bm25_score") is not None:
+            entry["bm25_score"] = round(float(meta["bm25_score"]), 6)
+        if meta.get("rerank_score") is not None:
+            entry["rerank_score"] = round(float(meta["rerank_score"]), 6)
+        records.append(entry)
+    return records
+
+
+def _record_trace_sink(
+    trace_sink: dict[str, Any] | None,
+    *,
+    response: AnswerResponse,
+    request: QueryRequest,
+    redacted_question: str,
+    retrieved: Sequence[RetrievedChunk],
+    stage_latencies_ms: dict[str, float],
+    cached: bool,
+    token_usage: dict[str, int] | None,
+) -> AnswerResponse:
+    if trace_sink is not None:
+        safe_question = redact_pii(redacted_question)[0] if redacted_question else ""
+        flags = list(response.metadata.get("guardrail_flags") or [])
+        trace_sink.update(
+            {
+                "trace_id": response.trace_id,
+                "role": request.role,
+                "redacted_question": safe_question,
+                "retrieved_chunks": _summarize_retrieved_chunks(retrieved),
+                "guardrail_flags": flags,
+                "refusal_reason": response.refusal_reason,
+                "model_used": response.model_used,
+                "cached": cached,
+                "input_tokens": token_usage.get("input_tokens") if token_usage else None,
+                "output_tokens": token_usage.get("output_tokens") if token_usage else None,
+                "total_tokens": token_usage.get("total_tokens") if token_usage else None,
+                "stage_latencies_ms": dict(stage_latencies_ms),
+                "total_latency_ms": response.latency_ms,
+            }
+        )
+    return response
+
+
 def answer_question(
     request: QueryRequest,
     *,
@@ -203,6 +258,8 @@ def answer_question(
     guardrails_enabled: bool | None = None,
     prompt_canary: str = "",
     secrets: Sequence[str] = (),
+    trace_sink: dict[str, Any] | None = None,
+    retrieval_stage_latencies: dict[str, float] | None = None,
 ) -> AnswerResponse:
     """Execute input-guard -> retrieve -> prompt -> generate -> cite/output-guard pipeline."""
     start = time.perf_counter()
@@ -212,19 +269,23 @@ def answer_question(
     allowed_levels = cfg.roles[request.role]
     active_retriever = retriever if retriever is not None else dense_retrieve
 
+    stage_latencies_ms: dict[str, float] = {}
     input_flags: list[str] = []
     effective_question = request.question
+
+    guard_start = time.perf_counter()
     if use_guardrails:
         decision = check_input(request.question, request.role)
         input_flags = list(decision.flags)
         if not decision.allowed:
+            stage_latencies_ms["guardrails"] = round((time.perf_counter() - guard_start) * 1000.0, 2)
             logger.info(
                 "Input blocked by guardrails (trace_id=%s, role=%s, flags=%s)",
                 active_trace,
                 request.role,
                 input_flags,
             )
-            return AnswerResponse(
+            blocked_resp = AnswerResponse(
                 answer=BLOCKED_INPUT_MESSAGE,
                 citations=[],
                 refused=True,
@@ -237,14 +298,31 @@ def answer_question(
                     "guardrail_flags": input_flags,
                 },
             )
+            return _record_trace_sink(
+                trace_sink,
+                response=blocked_resp,
+                request=request,
+                redacted_question=decision.redacted_question,
+                retrieved=[],
+                stage_latencies_ms=stage_latencies_ms,
+                cached=False,
+                token_usage=None,
+            )
         effective_question = decision.redacted_question
+    stage_latencies_ms["guardrails"] = round((time.perf_counter() - guard_start) * 1000.0, 2)
 
+    ret_start = time.perf_counter()
     search_query = (
         query_rewriter(effective_question, request.history)
         if query_rewriter is not None
         else effective_question
     )
     retrieved = active_retriever(search_query, k, allowed_levels)
+    if retrieval_stage_latencies:
+        stage_latencies_ms.update(retrieval_stage_latencies)
+    else:
+        stage_latencies_ms["retrieval"] = round((time.perf_counter() - ret_start) * 1000.0, 2)
+
     top_score = _extract_dense_gate_score(retrieved)
     confidence = max(0.0, min(1.0, float(top_score)))
 
@@ -254,7 +332,7 @@ def answer_question(
             if not retrieved
             else f"top_score {top_score:.4f} below refusal_score_threshold {cfg.refusal_score_threshold:.4f}"
         )
-        return AnswerResponse(
+        pre_refusal = AnswerResponse(
             answer=INSUFFICIENT_CONTEXT_MESSAGE,
             citations=[],
             refused=True,
@@ -266,6 +344,16 @@ def answer_question(
                 "guardrails_enabled": use_guardrails,
                 "guardrail_flags": input_flags,
             },
+        )
+        return _record_trace_sink(
+            trace_sink,
+            response=pre_refusal,
+            request=request,
+            redacted_question=effective_question,
+            retrieved=retrieved,
+            stage_latencies_ms=stage_latencies_ms,
+            cached=False,
+            token_usage=None,
         )
 
     if llm is None:
@@ -281,6 +369,8 @@ def answer_question(
         canary=prompt_canary if use_guardrails else "",
     )
     model_used: str | None = getattr(llm, "model", None)
+    llm_cached = False
+    token_usage: dict[str, int] | None = None
     base_meta: dict[str, Any] = {
         "guardrails_enabled": use_guardrails,
         "guardrail_flags": list(input_flags),
@@ -288,9 +378,15 @@ def answer_question(
     if model_used:
         base_meta["model"] = model_used
 
+    gen_start = time.perf_counter()
     try:
+        gen_with_meta = getattr(llm, "generate_with_metadata", None)
         gen_with_model = getattr(llm, "generate_with_model", None)
-        if callable(gen_with_model):
+        if callable(gen_with_meta):
+            raw_output, model_used, llm_cached, token_usage = gen_with_meta(
+                prompt, response_mime_type="application/json"
+            )
+        elif callable(gen_with_model):
             raw_output, model_used = gen_with_model(
                 prompt, response_mime_type="application/json"
             )
@@ -299,6 +395,7 @@ def answer_question(
         if model_used:
             base_meta["model"] = model_used
     except Exception as exc:  # noqa: BLE001 — return structured refusal instead of HTTP 500
+        stage_latencies_ms["generation"] = round((time.perf_counter() - gen_start) * 1000.0, 2)
         reason, user_msg = _classify_llm_failure(exc)
         logger.warning(
             "LLM generation failed (trace_id=%s, error_type=%s, reason=%s)",
@@ -306,7 +403,7 @@ def answer_question(
             type(exc).__name__,
             reason,
         )
-        return AnswerResponse(
+        err_resp = AnswerResponse(
             answer=user_msg,
             citations=[],
             refused=True,
@@ -317,9 +414,21 @@ def answer_question(
             model_used=model_used,
             metadata=base_meta,
         )
+        return _record_trace_sink(
+            trace_sink,
+            response=err_resp,
+            request=request,
+            redacted_question=effective_question,
+            retrieved=retrieved,
+            stage_latencies_ms=stage_latencies_ms,
+            cached=False,
+            token_usage=None,
+        )
+
+    stage_latencies_ms["generation"] = round((time.perf_counter() - gen_start) * 1000.0, 2)
 
     if not isinstance(raw_output, str) or not raw_output.strip():
-        return AnswerResponse(
+        empty_resp = AnswerResponse(
             answer="The language model returned an empty or blocked response. Please try again.",
             citations=[],
             refused=True,
@@ -330,12 +439,22 @@ def answer_question(
             model_used=model_used,
             metadata=base_meta,
         )
+        return _record_trace_sink(
+            trace_sink,
+            response=empty_resp,
+            request=request,
+            redacted_question=effective_question,
+            retrieved=retrieved,
+            stage_latencies_ms=stage_latencies_ms,
+            cached=llm_cached,
+            token_usage=token_usage,
+        )
 
     try:
         payload = parse_llm_json(raw_output)
     except (ValueError, json.JSONDecodeError) as exc:
         logger.warning("Failed to parse LLM JSON output (trace_id=%s): %s", active_trace, exc)
-        return AnswerResponse(
+        bad_json_resp = AnswerResponse(
             answer=INSUFFICIENT_CONTEXT_MESSAGE,
             citations=[],
             refused=True,
@@ -345,6 +464,16 @@ def answer_question(
             latency_ms=round((time.perf_counter() - start) * 1000.0, 2),
             model_used=model_used,
             metadata=base_meta,
+        )
+        return _record_trace_sink(
+            trace_sink,
+            response=bad_json_resp,
+            request=request,
+            redacted_question=effective_question,
+            retrieved=retrieved,
+            stage_latencies_ms=stage_latencies_ms,
+            cached=llm_cached,
+            token_usage=token_usage,
         )
 
     can_answer = bool(payload.get("can_answer", False))
@@ -369,14 +498,28 @@ def answer_question(
             metadata=base_meta,
         )
         if use_guardrails:
-            return check_output(
+            out_guard_start = time.perf_counter()
+            refusal_resp = check_output(
                 refusal_resp,
                 retrieved,
                 prompt_canary=prompt_canary,
                 secrets=secrets,
                 input_flags=input_flags,
             )
-        return refusal_resp
+            stage_latencies_ms["guardrails"] = round(
+                stage_latencies_ms["guardrails"] + (time.perf_counter() - out_guard_start) * 1000.0,
+                2,
+            )
+        return _record_trace_sink(
+            trace_sink,
+            response=refusal_resp,
+            request=request,
+            redacted_question=effective_question,
+            retrieved=retrieved,
+            stage_latencies_ms=stage_latencies_ms,
+            cached=llm_cached,
+            token_usage=token_usage,
+        )
 
     allowed_set = set(allowed_levels)
     citations: list[Citation] = []
@@ -425,11 +568,25 @@ def answer_question(
         metadata=base_meta,
     )
     if use_guardrails:
-        return check_output(
+        out_guard_start = time.perf_counter()
+        response = check_output(
             response,
             retrieved,
             prompt_canary=prompt_canary,
             secrets=secrets,
             input_flags=input_flags,
         )
-    return response
+        stage_latencies_ms["guardrails"] = round(
+            stage_latencies_ms["guardrails"] + (time.perf_counter() - out_guard_start) * 1000.0,
+            2,
+        )
+    return _record_trace_sink(
+        trace_sink,
+        response=response,
+        request=request,
+        redacted_question=effective_question,
+        retrieved=retrieved,
+        stage_latencies_ms=stage_latencies_ms,
+        cached=llm_cached,
+        token_usage=token_usage,
+    )

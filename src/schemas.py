@@ -132,6 +132,7 @@ class UserInfo(BaseModel):
     username: str = Field(min_length=1)
     role: str = Field(min_length=1)
     authenticated: bool = True
+    can_view_dashboard: bool = False
 
 
 GoldenCategory = Literal[
@@ -330,3 +331,56 @@ class RedTeamReport(BaseModel):
     off_by_category: dict[str, RedTeamCategorySummary] = Field(default_factory=dict)
     on_overall: RedTeamCategorySummary = Field(default_factory=RedTeamCategorySummary)
     off_overall: RedTeamCategorySummary = Field(default_factory=RedTeamCategorySummary)
+
+
+FeedbackRating = Literal["up", "down"]
+
+
+class FeedbackRequest(BaseModel):
+    """User thumbs-up/down feedback linked to an existing query trace_id."""
+
+    trace_id: str = Field(min_length=1)
+    rating: FeedbackRating
+    comment: str | None = Field(default=None, max_length=500)
+
+
+class FeedbackResponse(BaseModel):
+    """Stored feedback acknowledgement returned by POST /feedback."""
+
+    trace_id: str = Field(min_length=1)
+    rating: FeedbackRating
+    comment: str | None = None
+    updated_at: str = Field(min_length=1)
+
+
+class StageLatencySummary(BaseModel):
+    """Percentile latency metrics for a single pipeline stage."""
+
+    p50_ms: float = Field(ge=0.0)
+    p95_ms: float = Field(ge=0.0)
+    count: int = Field(ge=0)
+
+
+class TraceSummaryItem(BaseModel):
+    """Privacy-safe summary row for recent traces (never includes question text)."""
+
+    trace_id: str = Field(min_length=1)
+    timestamp: str = Field(min_length=1)
+    role: str = Field(min_length=1)
+    refusal_reason: str | None = None
+    latency_ms: float = Field(ge=0.0)
+
+
+class MetricsSummaryResponse(BaseModel):
+    """Operational telemetry metrics returned by GET /metrics-summary."""
+
+    request_count: int = Field(ge=0)
+    stage_latencies: dict[str, StageLatencySummary] = Field(default_factory=dict)
+    refusal_rate: float = Field(ge=0.0, le=1.0)
+    refusals_by_reason: dict[str, int] = Field(default_factory=dict)
+    guardrail_block_rate: float = Field(ge=0.0, le=1.0)
+    cache_hit_rate: float = Field(ge=0.0, le=1.0)
+    avg_tokens: float | None = None
+    thumbs_up_ratio: float | None = None
+    feedback_count: int = Field(default=0, ge=0)
+    last_20_traces: list[TraceSummaryItem] = Field(default_factory=list)

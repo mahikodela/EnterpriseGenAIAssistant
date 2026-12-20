@@ -33,6 +33,7 @@ class EnvConfig(BaseModel):
     CHROMA_DIR: str = Field(default="chroma_db", min_length=1)
     AUTH_SECRET: str = Field(min_length=32)
     AUTH_DB_PATH: str = Field(default="data/processed/auth.db", min_length=1)
+    TRACES_DB_PATH: str = Field(default="data/processed/traces.db", min_length=1)
     PROMPT_CANARY: str = Field(min_length=8)
     UI_ORIGIN: str = Field(default="http://localhost:8501", min_length=1)
 
@@ -52,6 +53,14 @@ class EnvConfig(BaseModel):
             return "data/processed/auth.db"
         return value
 
+    @field_validator("TRACES_DB_PATH", mode="before")
+    @classmethod
+    def default_traces_db_path_if_blank(cls, value: Any) -> Any:
+        """Fallback to default data/processed/traces.db if TRACES_DB_PATH is blank."""
+        if value is None or (isinstance(value, str) and not value.strip()):
+            return "data/processed/traces.db"
+        return value
+
     @field_validator("UI_ORIGIN", mode="before")
     @classmethod
     def default_ui_origin_if_blank(cls, value: Any) -> Any:
@@ -69,6 +78,7 @@ class EnvConfig(BaseModel):
         "CHROMA_DIR",
         "AUTH_SECRET",
         "AUTH_DB_PATH",
+        "TRACES_DB_PATH",
         "PROMPT_CANARY",
         "UI_ORIGIN",
         mode="before",
@@ -90,6 +100,12 @@ class EnvConfig(BaseModel):
     def auth_db_path(self) -> Path:
         """Resolved Path for the SQLite user authentication database."""
         raw = Path(self.AUTH_DB_PATH)
+        return raw if raw.is_absolute() else PROJECT_ROOT / raw
+
+    @property
+    def traces_db_path(self) -> Path:
+        """Resolved Path for the SQLite trace & feedback database."""
+        raw = Path(self.TRACES_DB_PATH)
         return raw if raw.is_absolute() else PROJECT_ROOT / raw
 
     @property
@@ -156,6 +172,7 @@ class CorpusConfig(BaseModel):
     rerank_candidates: int = Field(default=20, gt=0)
     rerank_top_k: int = Field(default=5, gt=0)
     guardrails_enabled: bool = True
+    dashboard_roles: list[str] = Field(default_factory=list)
 
     @field_validator("corpus_name")
     @classmethod
@@ -198,6 +215,12 @@ class CorpusConfig(BaseModel):
                 raise ValueError(
                     f"Demo user {demo_user.username!r} references unknown role "
                     f"{demo_user.role!r}. Expected one of: {allowed}"
+                )
+        for dash_role in self.dashboard_roles:
+            if dash_role not in self.roles:
+                allowed = ", ".join(sorted(self.roles))
+                raise ValueError(
+                    f"dashboard_roles references unknown role {dash_role!r}. Expected one of: {allowed}"
                 )
         return self
 

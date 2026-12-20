@@ -60,3 +60,6 @@ rrf_k: 60
 rerank_candidates: 20
 rerank_top_k: 5
 guardrails_enabled: true
+dashboard_roles:
+  - manager
+  - hr_admin

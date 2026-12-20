@@ -27,11 +27,14 @@ class AuthContext:
 
     def resolve_user(self, authorization: str | None) -> UserInfo:
         """Resolve UserInfo from optional Bearer token, looking up DB role for tokens."""
+        dashboard_roles = set(self.corpus_config.dashboard_roles)
         if authorization is None or not authorization.strip():
+            guest_role = self.corpus_config.lowest_privilege_role()
             return UserInfo(
                 username="guest",
-                role=self.corpus_config.lowest_privilege_role(),
+                role=guest_role,
                 authenticated=False,
+                can_view_dashboard=guest_role in dashboard_roles,
             )
 
         parts = authorization.strip().split(" ", 1)
@@ -56,6 +59,7 @@ class AuthContext:
             username=user_record.username,
             role=user_record.role,
             authenticated=True,
+            can_view_dashboard=user_record.role in dashboard_roles,
         )
 
 

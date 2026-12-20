@@ -106,6 +106,31 @@ def _extract_response_text(response: Any) -> str:
     raise ValueError("LLM response contained no text content")
 
 
+def _extract_token_usage(response: Any) -> dict[str, int] | None:
+    """Extract input/output/total token counts from Gemini response metadata when available."""
+    usage = getattr(response, "usage_metadata", None)
+    if usage is None:
+        return None
+    if isinstance(usage, dict):
+        in_tok = usage.get("prompt_token_count")
+        out_tok = usage.get("candidates_token_count")
+        tot_tok = usage.get("total_token_count")
+    else:
+        in_tok = getattr(usage, "prompt_token_count", None)
+        out_tok = getattr(usage, "candidates_token_count", None)
+        tot_tok = getattr(usage, "total_token_count", None)
+    result: dict[str, int] = {}
+    if in_tok is not None:
+        result["input_tokens"] = int(in_tok)
+    if out_tok is not None:
+        result["output_tokens"] = int(out_tok)
+    if tot_tok is not None:
+        result["total_tokens"] = int(tot_tok)
+    elif in_tok is not None and out_tok is not None:
+        result["total_tokens"] = int(in_tok) + int(out_tok)
+    return result or None
+
+
 class LLMClient:
     """Gemini LLM client enforcing disk caching, RPM throttling, and backoff."""
 
@@ -217,14 +242,14 @@ class LLMClient:
                 wait_seconds = max(0.01, 60.0 - (now - _REQUEST_TIMESTAMPS[0]))
             self._sleep(wait_seconds)
 
-    def _call_sdk(
+    def _call_sdk_with_usage(
         self,
         model_name: str,
         prompt: str,
         *,
         temperature: float,
         response_mime_type: str | None,
-    ) -> str:
+    ) -> tuple[str, dict[str, int] | None]:
         with self._counter_lock:
             self._uncached_calls += 1
         client = self._get_client()
@@ -237,9 +262,25 @@ class LLMClient:
             contents=prompt,
             config=config,
         )
-        return _extract_response_text(response)
+        return _extract_response_text(response), _extract_token_usage(response)
 
-    def _generate_single_model(
+    def _call_sdk(
+        self,
+        model_name: str,
+        prompt: str,
+        *,
+        temperature: float,
+        response_mime_type: str | None,
+    ) -> str:
+        text, _ = self._call_sdk_with_usage(
+            model_name,
+            prompt,
+            temperature=temperature,
+            response_mime_type=response_mime_type,
+        )
+        return text
+
+    def _generate_single_model_with_meta(
         self,
         model_name: str,
         prompt: str,
@@ -247,18 +288,18 @@ class LLMClient:
         temperature: float,
         response_mime_type: str | None,
         use_cache: bool,
-    ) -> str:
+    ) -> tuple[str, bool, dict[str, int] | None]:
         key = self.cache_key(model_name, prompt)
         if use_cache:
             cached = self._read_cache(key)
             if cached is not None:
-                return cached
+                return cached, True, None
 
         last_exc: Exception | None = None
         for attempt in range(self._max_retries + 1):
             self._wait_for_rpm_slot()
             try:
-                text = self._call_sdk(
+                text, usage = self._call_sdk_with_usage(
                     model_name,
                     prompt,
                     temperature=temperature,
@@ -275,7 +316,7 @@ class LLMClient:
                         )
                     else:
                         self._write_cache(key, model_name, text)
-                return text
+                return text, False, usage
             except Exception as exc:  # noqa: BLE001 — inspect SDK error codes cleanly
                 last_exc = exc
                 if not _is_retryable_error(exc) or attempt >= self._max_retries:
@@ -297,7 +338,25 @@ class LLMClient:
         assert last_exc is not None
         raise last_exc
 
-    def generate_with_model(
+    def _generate_single_model(
+        self,
+        model_name: str,
+        prompt: str,
+        *,
+        temperature: float,
+        response_mime_type: str | None,
+        use_cache: bool,
+    ) -> str:
+        text, _, _ = self._generate_single_model_with_meta(
+            model_name,
+            prompt,
+            temperature=temperature,
+            response_mime_type=response_mime_type,
+            use_cache=use_cache,
+        )
+        return text
+
+    def generate_with_metadata(
         self,
         prompt: str,
         *,
@@ -305,8 +364,8 @@ class LLMClient:
         temperature: float = 0.0,
         response_mime_type: str | None = None,
         use_cache: bool = True,
-    ) -> tuple[str, str]:
-        """Generate text and return (text, actual_model_used)."""
+    ) -> tuple[str, str, bool, dict[str, int] | None]:
+        """Generate text and return (text, actual_model_used, cached, token_usage)."""
         primary_model = model or self._model
         candidates = (
             (primary_model,)
@@ -317,7 +376,7 @@ class LLMClient:
         last_exc: Exception | None = None
         for idx, candidate in enumerate(candidates):
             try:
-                text = self._generate_single_model(
+                text, cached, usage = self._generate_single_model_with_meta(
                     candidate,
                     prompt,
                     temperature=temperature,
@@ -326,7 +385,7 @@ class LLMClient:
                 )
                 if idx > 0:
                     logger.info("LLM request succeeded using fallback model=%s", candidate)
-                return text, candidate
+                return text, candidate, cached, usage
             except Exception as exc:  # noqa: BLE001
                 last_exc = exc
                 if is_daily_quota_error(exc) and idx + 1 < len(candidates):
@@ -340,6 +399,25 @@ class LLMClient:
 
         assert last_exc is not None
         raise last_exc
+
+    def generate_with_model(
+        self,
+        prompt: str,
+        *,
+        model: str | None = None,
+        temperature: float = 0.0,
+        response_mime_type: str | None = None,
+        use_cache: bool = True,
+    ) -> tuple[str, str]:
+        """Generate text and return (text, actual_model_used)."""
+        text, candidate, _, _ = self.generate_with_metadata(
+            prompt,
+            model=model,
+            temperature=temperature,
+            response_mime_type=response_mime_type,
+            use_cache=use_cache,
+        )
+        return text, candidate
 
     def generate(
         self,

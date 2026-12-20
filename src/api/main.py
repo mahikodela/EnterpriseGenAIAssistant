@@ -4,13 +4,15 @@ from __future__ import annotations
 
 import logging
 import os
+from collections import deque
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
+import threading
 import time
-from typing import Any, AsyncIterator, Sequence
+from typing import Any, AsyncIterator, Callable, Sequence
 
-from fastapi import Depends, FastAPI, HTTPException
+from fastapi import Depends, FastAPI, HTTPException, Request
 from fastapi.middleware.cors import CORSMiddleware
 
 from src.auth.deps import AuthContext, get_current_role, get_current_user_info
@@ -29,6 +31,7 @@ from src.generation.answer import (
     answer_question,
 )
 from src.generation.llm import LLMClient
+from src.obs.tracing import DEFAULT_TRACES_DB_PATH, TraceStore
 from src.retrieval.bm25 import BM25Index
 from src.retrieval.dense import retrieve as dense_retrieve
 from src.retrieval.hybrid import retrieve_with_stages as hybrid_retrieve_with_stages
@@ -37,7 +40,10 @@ from src.retrieval.rewrite import rewrite as rewrite_query
 from src.schemas import (
     AccessLevel,
     AnswerResponse,
+    FeedbackRequest,
+    FeedbackResponse,
     LoginRequest,
+    MetricsSummaryResponse,
     QueryPayload,
     QueryRequest,
     RetrievedChunk,
@@ -55,6 +61,38 @@ SUPPORTED_PIPELINE_CONFIGS: tuple[str, ...] = (
     "hybrid_rerank",
     "hybrid_rerank_rewrite",
 )
+
+
+class FeedbackRateLimiter:
+    """In-memory per-process sliding-window rate limiter for POST /feedback."""
+
+    def __init__(
+        self,
+        *,
+        max_requests: int = 30,
+        window_seconds: int = 60,
+        now_fn: Callable[[], float] = time.time,
+    ) -> None:
+        self._max_requests = max_requests
+        self._window_seconds = window_seconds
+        self._now = now_fn
+        self._lock = threading.Lock()
+        self._events: dict[str, deque[float]] = {}
+
+    def check_and_record(self, key: str) -> int | None:
+        """Record a feedback request or return Retry-After seconds if rate-limited."""
+        normalized = key.strip().lower() or "anonymous"
+        now = self._now()
+        cutoff = now - self._window_seconds
+        with self._lock:
+            bucket = self._events.setdefault(normalized, deque())
+            while bucket and bucket[0] <= cutoff:
+                bucket.popleft()
+            if len(bucket) >= self._max_requests:
+                retry_after = max(1, int(bucket[0] + self._window_seconds - now + 0.999))
+                return retry_after
+            bucket.append(now)
+            return None
 
 
 @dataclass
@@ -85,6 +123,8 @@ class RAGPipeline:
     guardrails_enabled: bool = True
     prompt_canary: str = field(default="", repr=False)
     secrets: tuple[str, ...] = field(default=(), repr=False)
+    trace_store: TraceStore | None = None
+    feedback_limiter: FeedbackRateLimiter = field(default_factory=FeedbackRateLimiter)
 
     def retrieve_with_stages(
         self,
@@ -113,18 +153,56 @@ class RAGPipeline:
         )
 
     def query(self, request: QueryRequest) -> AnswerResponse:
-        """Execute end-to-end grounded retrieval and answer generation."""
-        return answer_question(
+        """Execute end-to-end grounded retrieval, answer generation, and safe trace logging."""
+        stage_latencies: dict[str, float] = {}
+        trace_sink: dict[str, Any] = {}
+
+        def _timed_retrieve(
+            q: str, limit: int, allowed_levels: Sequence[AccessLevel]
+        ) -> list[RetrievedChunk]:
+            if (
+                self._stage_retriever is not None
+                and (self._default_retriever is None or self.retriever is self._default_retriever)
+            ):
+                stage_out = self._stage_retriever(
+                    q, limit, allowed_levels, (), run_rewrite=False
+                )
+                stage_latencies.update(stage_out.stage_latencies_ms)
+                return stage_out.results
+            ret_start = time.perf_counter()
+            results = self.retriever(q, limit, allowed_levels)
+            stage_latencies["dense" if self.config_name == "dense_only" else "retrieval"] = round(
+                (time.perf_counter() - ret_start) * 1000.0, 2
+            )
+            return results
+
+        def _timed_rewriter(q: str, hist: Sequence[dict[str, str]]) -> str:
+            if self.query_rewriter is None:
+                return q
+            rw_start = time.perf_counter()
+            rewritten = self.query_rewriter(q, hist)
+            stage_latencies["rewrite"] = round((time.perf_counter() - rw_start) * 1000.0, 2)
+            return rewritten
+
+        response = answer_question(
             request,
             corpus_config=self.corpus_config,
-            retriever=self.retriever,
-            query_rewriter=self.query_rewriter,
+            retriever=_timed_retrieve,
+            query_rewriter=_timed_rewriter if self.query_rewriter is not None else None,
             llm=self.llm,
             k=self.top_k,
             guardrails_enabled=self.guardrails_enabled,
             prompt_canary=self.prompt_canary,
             secrets=self.secrets,
+            trace_sink=trace_sink,
+            retrieval_stage_latencies=stage_latencies,
         )
+        if self.trace_store is not None and trace_sink:
+            self.trace_store.log_trace_safely(
+                config_name=self.config_name,
+                **trace_sink,
+            )
+        return response
 
 
 def build_pipeline(
@@ -138,7 +216,10 @@ def build_pipeline(
     auth_context: AuthContext | None = None,
     auth_db_path: Path | str | None = None,
     auth_secret: str | None = None,
+    traces_db_path: Path | str | None = None,
+    trace_store: TraceStore | None = None,
     rate_limiter: LoginRateLimiter | None = None,
+    feedback_limiter: FeedbackRateLimiter | None = None,
     enable_model_fallbacks: bool = False,
     skip_llm: bool = False,
     skip_auth: bool = False,
@@ -232,10 +313,12 @@ def build_pipeline(
         limit: int,
         allowed_levels: Sequence[AccessLevel],
         history: Sequence[dict[str, str]] = (),
+        *,
+        run_rewrite: bool = True,
     ) -> RetrievalStageOutput:
         search_query = question
         stage_latencies: dict[str, float] = {}
-        if uses_rewrite:
+        if uses_rewrite and run_rewrite:
             rw_start = time.perf_counter()
             search_query = _rewrite(question, history)
             stage_latencies["rewrite"] = round((time.perf_counter() - rw_start) * 1000.0, 2)
@@ -311,6 +394,15 @@ def build_pipeline(
         collected_secrets.extend([env_cfg.AUTH_SECRET, env_cfg.GEMINI_API_KEY])
     unique_secrets = tuple(dict.fromkeys(s for s in collected_secrets if s and s.strip()))
 
+    resolved_traces_db = (
+        Path(traces_db_path)
+        if traces_db_path is not None
+        else (env_cfg.traces_db_path if env_cfg is not None else DEFAULT_TRACES_DB_PATH)
+    )
+    resolved_trace_store = (
+        trace_store if trace_store is not None else TraceStore(resolved_traces_db)
+    )
+
     return RAGPipeline(
         corpus_config=cfg,
         vector_store=store,
@@ -330,6 +422,8 @@ def build_pipeline(
         guardrails_enabled=active_guardrails,
         prompt_canary=resolved_canary,
         secrets=unique_secrets,
+        trace_store=resolved_trace_store,
+        feedback_limiter=feedback_limiter if feedback_limiter is not None else FeedbackRateLimiter(),
     )
 
 
@@ -451,6 +545,49 @@ def create_app(
             context={"corpus_config": active.corpus_config},
         )
         return active.query(internal_request)
+
+    @application.post("/feedback", response_model=FeedbackResponse)
+    def feedback(
+        payload: FeedbackRequest,
+        request: Request,
+        user_info: UserInfo = Depends(get_current_user_info),
+    ) -> FeedbackResponse:
+        active = get_pipeline()
+        if active.trace_store is None:
+            raise HTTPException(status_code=503, detail="Trace storage is unavailable.")
+        client_host = request.client.host if request.client else "unknown"
+        rate_key = f"{user_info.username}:{client_host}"
+        retry_after = active.feedback_limiter.check_and_record(rate_key)
+        if retry_after is not None:
+            raise HTTPException(
+                status_code=429,
+                detail="Too many feedback submissions. Please try again later.",
+                headers={"Retry-After": str(retry_after)},
+            )
+        stored = active.trace_store.upsert_feedback(
+            trace_id=payload.trace_id,
+            rating=payload.rating,
+            comment=payload.comment,
+        )
+        if stored is None:
+            raise HTTPException(status_code=404, detail="Trace ID not found.")
+        return stored
+
+    @application.get("/metrics-summary", response_model=MetricsSummaryResponse)
+    def metrics_summary(
+        user_info: UserInfo = Depends(get_current_user_info),
+    ) -> MetricsSummaryResponse:
+        if not user_info.authenticated:
+            raise HTTPException(status_code=401, detail="Authentication required.")
+        active = get_pipeline()
+        if user_info.role not in active.corpus_config.dashboard_roles:
+            raise HTTPException(
+                status_code=403,
+                detail="You do not have permission to view operational metrics.",
+            )
+        if active.trace_store is None:
+            return TraceStore().get_metrics_summary()
+        return active.trace_store.get_metrics_summary()
 
     return application
 

@@ -313,7 +313,12 @@ def test_login_rate_limit_case_insensitive_me_and_token_rejection(
         headers={"Authorization": f"Bearer {token_body['access_token']}"},
     )
     assert me.status_code == 200
-    assert me.json() == {"username": "hr_demo", "role": "hr_admin", "authenticated": True}
+    assert me.json() == {
+        "username": "hr_demo",
+        "role": "hr_admin",
+        "authenticated": True,
+        "can_view_dashboard": False,
+    }
 
     # No token -> /auth/me returns guest info
     guest_me = client.get("/auth/me")
@@ -322,6 +327,7 @@ def test_login_rate_limit_case_insensitive_me_and_token_rejection(
         "username": "guest",
         "role": "employee",
         "authenticated": False,
+        "can_view_dashboard": False,
     }
 
     # Wrong password and unknown user return IDENTICAL generic 401 response
