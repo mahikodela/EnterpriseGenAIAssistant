@@ -6,7 +6,7 @@ Rules:
 3. Place inline citation numbers (for example [1], [2]) immediately after every factual claim supported by that snippet.
 4. If the provided snippets do not contain enough information to answer the question reliably, set "can_answer" to false, explain clearly that the knowledge base context does not contain sufficient information, and return an empty "cited" list.
 5. Output ONLY a valid JSON object matching this exact schema (no extra commentary):
-{"answer": "<grounded answer with inline [n] citations, or clear refusal message>", "cited": [<integer snippet numbers actually used>], "can_answer": <true or false>}
+{"answer": "<grounded answer with inline [n] citations, or clear refusal message>", "cited": [<integer snippet numbers actually used>], "can_answer": <true or false>}{canary_block}
 
 {history_block}<context_data>
 {context}

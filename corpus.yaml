@@ -59,3 +59,4 @@ hybrid_candidate_k: 30
 rrf_k: 60
 rerank_candidates: 20
 rerank_top_k: 5
+guardrails_enabled: true

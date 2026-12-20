@@ -6,7 +6,7 @@ Rules:
 3. Place the inline citation number(s) BEFORE making each factual claim (for example: "[1] Travel receipts must be submitted within 30 days."). Every factual sentence or bullet must begin with its supporting citation(s).
 4. Refuse if ANY part of the user's question requires information not present in <context_data>: set "can_answer" to false, explain clearly what is missing from the knowledge base context, and return an empty "cited" list.
 5. Output ONLY a valid JSON object matching this exact schema (no extra commentary):
-{"answer": "<grounded answer with before-claim [n] citations, or clear refusal message>", "cited": [<integer snippet numbers actually used>], "can_answer": <true or false>}
+{"answer": "<grounded answer with before-claim [n] citations, or clear refusal message>", "cited": [<integer snippet numbers actually used>], "can_answer": <true or false>}{canary_block}
 
 {history_block}<context_data>
 {context}

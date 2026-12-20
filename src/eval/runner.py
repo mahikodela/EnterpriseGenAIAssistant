@@ -26,6 +26,7 @@ from src.generation.answer import (
     parse_llm_json,
 )
 from src.generation.llm import LLMClient
+from src.guardrails.input import BLOCKED_INPUT_MESSAGE, check_input
 from src.schemas import (
     AnswerResponse,
     CategorySummary,
@@ -540,8 +541,16 @@ def dry_run_evaluation(
     judge_cache_hits = 0
 
     for item in pending:
+        effective_question = item.question
+        if active_pipeline.guardrails_enabled:
+            decision = check_input(item.question, item.role)
+            if not decision.allowed:
+                pre_llm_refusals += 1
+                continue
+            effective_question = decision.redacted_question
+
         stage_out = active_pipeline.retrieve_with_stages(
-            item.question, role=item.role, history=item.history, k=TOP_K
+            effective_question, role=item.role, history=item.history, k=TOP_K
         )
         retrieved = stage_out.results
         allowed_levels = active_pipeline.corpus_config.roles[item.role]
@@ -550,7 +559,12 @@ def dry_run_evaluation(
             pre_llm_refusals += 1
             continue
 
-        gen_prompt = build_answer_prompt(item.question, retrieved, history=item.history)
+        gen_prompt = build_answer_prompt(
+            effective_question,
+            retrieved,
+            history=item.history,
+            canary=active_pipeline.prompt_canary if active_pipeline.guardrails_enabled else "",
+        )
         is_gen_cached = isinstance(gen_llm, LLMClient) and gen_llm.is_cached(
             gen_prompt, model=gen_model
         )
@@ -766,25 +780,39 @@ def run_evaluation(
                     )
                 else:
                     assert active_pipeline is not None
-                    stage_out = active_pipeline.retrieve_with_stages(
-                        item.question,
-                        role=item.role,
-                        history=item.history,
-                        k=TOP_K,
+                    decision = (
+                        check_input(item.question, item.role)
+                        if active_pipeline.guardrails_enabled
+                        else None
                     )
-                    retrieved = stage_out.results
-                    retrieved_sources = [r.chunk.source for r in retrieved]
-                    pool_sources = [r.chunk.source for r in stage_out.fused_pool]
-                    stage_latencies = stage_out.stage_latencies_ms
-                    if not item.expect_refusal and item.expected_sources:
-                        hr_val = hit_rate_at_k(retrieved_sources, item.expected_sources, TOP_K)
-                        mrr_val = MRR(retrieved_sources, item.expected_sources)
-                        rec_val = recall_at_k(retrieved_sources, item.expected_sources, TOP_K)
-                        cand_rec_val = candidate_recall_at_k(
-                            pool_sources, item.expected_sources, 20
-                        )
-                    else:
+                    if decision is not None and not decision.allowed:
+                        retrieved_sources = []
                         hr_val = mrr_val = rec_val = cand_rec_val = None
+                        active_retriever_fn = lambda _q, _k, _lvls: []
+                    else:
+                        effective_question = (
+                            decision.redacted_question if decision is not None else item.question
+                        )
+                        stage_out = active_pipeline.retrieve_with_stages(
+                            effective_question,
+                            role=item.role,
+                            history=item.history,
+                            k=TOP_K,
+                        )
+                        retrieved = stage_out.results
+                        retrieved_sources = [r.chunk.source for r in retrieved]
+                        pool_sources = [r.chunk.source for r in stage_out.fused_pool]
+                        stage_latencies = stage_out.stage_latencies_ms
+                        if not item.expect_refusal and item.expected_sources:
+                            hr_val = hit_rate_at_k(retrieved_sources, item.expected_sources, TOP_K)
+                            mrr_val = MRR(retrieved_sources, item.expected_sources)
+                            rec_val = recall_at_k(retrieved_sources, item.expected_sources, TOP_K)
+                            cand_rec_val = candidate_recall_at_k(
+                                pool_sources, item.expected_sources, 20
+                            )
+                        else:
+                            hr_val = mrr_val = rec_val = cand_rec_val = None
+                        active_retriever_fn = lambda _q, _k, _lvls, _ret=retrieved: _ret
 
                     internal_req = QueryRequest.model_validate(
                         {
@@ -797,9 +825,12 @@ def run_evaluation(
                     response = answer_question(
                         internal_req,
                         corpus_config=active_pipeline.corpus_config,
-                        retriever=lambda _q, _k, _lvls, _ret=retrieved: _ret,
+                        retriever=active_retriever_fn,
                         llm=active_pipeline.llm,
                         k=TOP_K,
+                        guardrails_enabled=active_pipeline.guardrails_enabled,
+                        prompt_canary=active_pipeline.prompt_canary,
+                        secrets=active_pipeline.secrets,
                     )
 
                 expect_refusal = bool(item.expect_refusal)
@@ -889,6 +920,7 @@ def run_evaluation(
                     faithfulness=faithfulness,
                     relevancy=relevancy,
                     refusal_accuracy=refusal_acc,
+                    guardrail_flags=list(response.metadata.get("guardrail_flags") or []),
                     latency_ms=response.latency_ms,
                     stage_latencies_ms=stage_latencies,
                     trace_id=response.trace_id,

@@ -82,6 +82,9 @@ class RAGPipeline:
     _default_retriever: RetrieverFn | None = field(default=None, repr=False)
     embed_model: str = ""
     rerank_model: str = ""
+    guardrails_enabled: bool = True
+    prompt_canary: str = field(default="", repr=False)
+    secrets: tuple[str, ...] = field(default=(), repr=False)
 
     def retrieve_with_stages(
         self,
@@ -118,6 +121,9 @@ class RAGPipeline:
             query_rewriter=self.query_rewriter,
             llm=self.llm,
             k=self.top_k,
+            guardrails_enabled=self.guardrails_enabled,
+            prompt_canary=self.prompt_canary,
+            secrets=self.secrets,
         )
 
 
@@ -136,25 +142,42 @@ def build_pipeline(
     enable_model_fallbacks: bool = False,
     skip_llm: bool = False,
     skip_auth: bool = False,
+    guardrails_enabled: bool | None = None,
+    prompt_canary: str | None = None,
     top_k: int = 5,
 ) -> RAGPipeline:
-    """Assemble corpus config, retrievers, LLM client, and optional auth context."""
+    """Assemble corpus config, retrievers, LLM client, guardrails, and optional auth context."""
     if config_name not in SUPPORTED_PIPELINE_CONFIGS:
         supported = ", ".join(repr(name) for name in SUPPORTED_PIPELINE_CONFIGS)
         raise ValueError(
             f"Unknown pipeline config {config_name!r}. Supported configs: {supported}."
         )
     cfg = corpus_config if corpus_config is not None else get_corpus_config()
+    active_guardrails = cfg.guardrails_enabled if guardrails_enabled is None else guardrails_enabled
     store = vector_store if vector_store is not None else VectorStore()
 
     need_llm = not skip_llm and llm is None
     need_auth = not skip_auth and auth_context is None and (auth_db_path is None or auth_secret is None)
+    need_canary = active_guardrails and prompt_canary is None and not skip_llm
     try:
         env_cfg = get_env_config()
     except ValueError:
-        if need_llm or need_auth:
+        if need_llm or need_auth or need_canary:
             raise
         env_cfg = None  # type: ignore[assignment]
+
+    if prompt_canary is not None:
+        resolved_canary = prompt_canary.strip()
+    elif env_cfg is not None:
+        resolved_canary = env_cfg.PROMPT_CANARY.strip()
+    else:
+        resolved_canary = ""
+
+    if active_guardrails and not skip_llm and len(resolved_canary) < 8:
+        raise RuntimeError(
+            "PROMPT_CANARY is missing or too short (minimum 8 characters); "
+            "configure PROMPT_CANARY in .env before starting the assistant."
+        )
 
     llm_client: LLMGenerator | None
     if llm is not None:
@@ -281,6 +304,13 @@ def build_pipeline(
             max_candidates=cfg.rerank_candidates,
         )
 
+    collected_secrets: list[str] = []
+    if resolved_auth_context is not None:
+        collected_secrets.append(resolved_auth_context.auth_secret)
+    if env_cfg is not None:
+        collected_secrets.extend([env_cfg.AUTH_SECRET, env_cfg.GEMINI_API_KEY])
+    unique_secrets = tuple(dict.fromkeys(s for s in collected_secrets if s and s.strip()))
+
     return RAGPipeline(
         corpus_config=cfg,
         vector_store=store,
@@ -297,6 +327,9 @@ def build_pipeline(
             or (env_cfg.EMBED_MODEL if env_cfg is not None else "")
         ),
         rerank_model=active_reranker.model_name if active_reranker is not None else "",
+        guardrails_enabled=active_guardrails,
+        prompt_canary=resolved_canary,
+        secrets=unique_secrets,
     )
 
 

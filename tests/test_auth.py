@@ -246,6 +246,7 @@ def test_startup_fails_without_or_short_auth_secret(
     monkeypatch.setenv("JUDGE_MODEL", "test-judge")
     monkeypatch.setenv("EMBED_MODEL", "test-embed")
     monkeypatch.setenv("RERANK_MODEL", "test-rerank")
+    monkeypatch.setenv("PROMPT_CANARY", "test-canary-secret-value")
     monkeypatch.setenv("AUTH_DB_PATH", str(tmp_path / "auth.db"))
     monkeypatch.setenv("CHROMA_DIR", str(tmp_path / "chroma"))
 

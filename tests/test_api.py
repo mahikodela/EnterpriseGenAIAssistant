@@ -139,6 +139,7 @@ def test_build_pipeline_fallbacks_enabled_only_when_requested(
     monkeypatch.setenv("EMBED_MODEL", "embed-m")
     monkeypatch.setenv("RERANK_MODEL", "rerank-m")
     monkeypatch.setenv("AUTH_SECRET", "test-only-auth-secret-at-least-32-bytes-long")
+    monkeypatch.setenv("PROMPT_CANARY", "test-canary-secret-value")
     monkeypatch.setenv("AUTH_DB_PATH", str(tmp_path / "auth.db"))
     monkeypatch.setenv("CHROMA_DIR", str(tmp_path / "chroma"))
 

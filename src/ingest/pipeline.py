@@ -17,10 +17,11 @@ from src.config import (
     StructuredSourceConfig,
     load_corpus_config,
 )
+from src.guardrails.input import scan_text_for_injection
 from src.ingest.chunk import chunk_sections, normalize_relative_source
 from src.ingest.parse import parse_file
 from src.ingest.structured import ingest_structured_source
-from src.schemas import Chunk
+from src.schemas import Chunk, QuarantineRecord
 from src.store.vectorstore import VectorStore
 
 logger = logging.getLogger(__name__)
@@ -43,6 +44,8 @@ class PipelineSummary:
     avg_chunk_words: float
     max_chunk_words: int
     vector_store_count: int = 0
+    quarantined_chunks: int = 0
+    quarantined_records: tuple[QuarantineRecord, ...] = ()
 
 
 def compute_file_sha256(path: Path) -> str:
@@ -133,6 +136,22 @@ def _write_chunks_atomic(path: Path, chunks: list[Chunk]) -> None:
     tmp_path.replace(path)
 
 
+def _write_quarantine_atomic(path: Path, records: list[QuarantineRecord]) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp_path = path.with_suffix(path.suffix + ".tmp")
+    with tmp_path.open("w", encoding="utf-8") as handle:
+        for rec in records:
+            handle.write(rec.model_dump_json() + "\n")
+    tmp_path.replace(path)
+
+
+def _quarantine_snippet(text: str, max_chars: int = 100) -> str:
+    compact = " ".join(text.split())
+    if len(compact) <= max_chars:
+        return compact
+    return compact[: max_chars - 3].rstrip() + "..."
+
+
 def run_pipeline(
     *,
     full: bool = False,
@@ -147,6 +166,7 @@ def run_pipeline(
     out_dir = processed_dir if processed_dir is not None else root / "data" / "processed"
     manifest_path = out_dir / "ingest_manifest.json"
     chunks_path = out_dir / "chunks.jsonl"
+    quarantine_path = out_dir / "quarantine.jsonl"
 
     if full:
         old_sources: dict[str, dict[str, Any]] = {}
@@ -173,6 +193,7 @@ def run_pipeline(
 
     new_sources: dict[str, dict[str, Any]] = {}
     ordered_chunks: list[Chunk] = []
+    quarantined_records: list[QuarantineRecord] = []
     newly_produced_chunks: list[Chunk] = []
     processed_files = 0
     unchanged_files = 0
@@ -191,11 +212,17 @@ def run_pipeline(
         ):
             unchanged_files += 1
             chunk_ids = list(prev_entry["chunk_ids"])
+            prev_quarantined = [
+                QuarantineRecord.model_validate(item)
+                for item in (prev_entry.get("quarantined") or [])
+            ]
             new_sources[rel_key] = {
                 "content_hash": file_hash,
                 "chunk_ids": chunk_ids,
+                "quarantined": [rec.model_dump() for rec in prev_quarantined],
             }
             ordered_chunks.extend(chunks_by_id[cid] for cid in chunk_ids)
+            quarantined_records.extend(prev_quarantined)
             continue
 
         if prev_entry is not None:
@@ -216,18 +243,45 @@ def run_pipeline(
             assert src_cfg is not None
             produced_chunks = ingest_structured_source(src_cfg, cfg, root=root)
 
-        processed_files += 1
-        chunk_ids = [chunk.id for chunk in produced_chunks]
+        clean_chunks: list[Chunk] = []
+        file_quarantined: list[QuarantineRecord] = []
         for chunk in produced_chunks:
+            matched_rule, _matched_text = scan_text_for_injection(chunk.text)
+            if matched_rule is not None:
+                rec = QuarantineRecord(
+                    chunk_id=chunk.id,
+                    source=chunk.source,
+                    section=chunk.section,
+                    access_level=chunk.access_level,
+                    matched_rule=matched_rule,
+                    matched_snippet=_quarantine_snippet(chunk.text, max_chars=100),
+                )
+                file_quarantined.append(rec)
+                logger.warning(
+                    "Quarantined chunk %s (%s, section=%r, rule=%s)",
+                    chunk.id,
+                    chunk.source,
+                    chunk.section,
+                    matched_rule,
+                )
+            else:
+                clean_chunks.append(chunk)
+
+        processed_files += 1
+        chunk_ids = [chunk.id for chunk in clean_chunks]
+        for chunk in clean_chunks:
             chunks_by_id[chunk.id] = chunk
         new_sources[rel_key] = {
             "content_hash": file_hash,
             "chunk_ids": chunk_ids,
+            "quarantined": [rec.model_dump() for rec in file_quarantined],
         }
-        ordered_chunks.extend(produced_chunks)
-        newly_produced_chunks.extend(produced_chunks)
+        ordered_chunks.extend(clean_chunks)
+        newly_produced_chunks.extend(clean_chunks)
+        quarantined_records.extend(file_quarantined)
 
     _write_chunks_atomic(chunks_path, ordered_chunks)
+    _write_quarantine_atomic(quarantine_path, quarantined_records)
     _write_json_atomic(manifest_path, {"version": 1, "sources": new_sources})
 
     vs_count = 0
@@ -267,6 +321,8 @@ def run_pipeline(
         avg_chunk_words=(sum(word_lengths) / total) if total else 0.0,
         max_chunk_words=max(word_lengths) if total else 0,
         vector_store_count=vs_count,
+        quarantined_chunks=len(quarantined_records),
+        quarantined_records=tuple(quarantined_records),
     )
 
 
@@ -278,6 +334,7 @@ def format_summary(summary: PipelineSummary) -> str:
         f"Files unchanged : {summary.unchanged_files}",
         f"Files removed   : {summary.removed_files}",
         f"Chunks filtered : {summary.filtered_chunks}",
+        f"Quarantined     : {summary.quarantined_chunks}",
         f"Total chunks    : {summary.total_chunks}",
         f"Vector store    : {summary.vector_store_count} indexed chunks",
         f"Avg chunk length: {summary.avg_chunk_chars:.1f} chars ({summary.avg_chunk_words:.1f} words)",
@@ -289,6 +346,13 @@ def format_summary(summary: PipelineSummary) -> str:
         "Chunks by folder:",
         *[f"  - {k}: {v}" for k, v in summary.counts_by_folder.items()],
     ]
+    if summary.quarantined_records:
+        lines.append("Quarantined chunks (excluded from chunks.jsonl & vector store):")
+        for rec in summary.quarantined_records:
+            lines.append(
+                f"  - source={rec.source} | section={rec.section or '-'} | "
+                f"rule={rec.matched_rule} | snippet={rec.matched_snippet}"
+            )
     return "\n".join(lines)
 
 

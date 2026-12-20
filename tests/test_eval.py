@@ -538,14 +538,6 @@ def test_dry_run_exact_cache_counts_max_llm_calls_and_ids_file(
     )
     judge = JudgeClient(llm=judge_llm, judge_model="judge-m", delay_seconds=0.0)
 
-    # Pre-populate exact cache entry for g1 generation ONLY (g1 judge not cached)
-    g1_gen_prompt = build_answer_prompt("Cached question?", retrieved)
-    gen_llm._write_cache(
-        gen_llm.cache_key("gen-m", g1_gen_prompt),
-        "gen-m",
-        '{"answer": "Buddies help [1].", "cited": [1], "can_answer": true}',
-    )
-
     store = VectorStore(
         persist_dir=tmp_path / "chroma",
         collection_name="dry_run_test",
@@ -561,6 +553,16 @@ def test_dry_run_exact_cache_counts_max_llm_calls_and_ids_file(
         auth_secret=TEST_ONLY_SECRET,
     )
     pipeline.retriever = lambda q, _k, _lvls: [] if "Australia" in q else retrieved
+
+    # Pre-populate exact cache entry for g1 generation ONLY (g1 judge not cached)
+    g1_gen_prompt = build_answer_prompt(
+        "Cached question?", retrieved, canary=pipeline.prompt_canary
+    )
+    gen_llm._write_cache(
+        gen_llm.cache_key("gen-m", g1_gen_prompt),
+        "gen-m",
+        '{"answer": "Buddies help [1].", "cited": [1], "can_answer": true}',
+    )
 
     plan = dry_run_evaluation(
         config_name="dense_only",

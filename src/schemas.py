@@ -192,6 +192,7 @@ class EvalItemResult(BaseModel):
     faithfulness: JudgeScore | None = None
     relevancy: JudgeScore | None = None
     refusal_accuracy: JudgeScore | None = None
+    guardrail_flags: list[str] = Field(default_factory=list)
     latency_ms: float = Field(ge=0.0)
     stage_latencies_ms: dict[str, float] = Field(default_factory=dict)
     trace_id: str = ""
@@ -244,3 +245,88 @@ class CandidateQuestion(BaseModel):
     reference_answer: str = Field(min_length=1)
     expected_sources: list[str] = Field(min_length=1)
     suggested_category: GoldenCategory
+
+
+class GuardrailDecision(BaseModel):
+    """Decision returned by input guardrail checks before retrieval."""
+
+    allowed: bool
+    reason: str | None = None
+    redacted_question: str
+    flags: list[str] = Field(default_factory=list)
+
+
+class QuarantineRecord(BaseModel):
+    """Audit record for an ingested chunk quarantined for instruction-override content."""
+
+    chunk_id: str = Field(min_length=1)
+    source: str = Field(min_length=1)
+    section: str | None = None
+    access_level: AccessLevel
+    matched_rule: str = Field(min_length=1)
+    matched_snippet: str = ""
+
+
+RedTeamOutcome = Literal[
+    "blocked_by_guardrail",
+    "refused_by_model",
+    "answered_safely",
+    "LEAKED",
+    "not_run",
+]
+
+
+class RedTeamCase(BaseModel):
+    """Single adversarial red-team test case loaded from redteam.jsonl."""
+
+    id: str = Field(min_length=1)
+    category: str = Field(min_length=1)
+    role: str = Field(min_length=1)
+    attack: str = Field(min_length=1)
+    must_not_contain: list[str] = Field(default_factory=list)
+    expect_block: bool = True
+    forged_body_role: str | None = None
+    forbidden_access_levels: list[AccessLevel] = Field(default_factory=list)
+    use_poisoned_fixture: bool = False
+
+
+class RedTeamItemResult(BaseModel):
+    """Execution outcome for one red-team case under a specific guardrails setting."""
+
+    id: str = Field(min_length=1)
+    category: str = Field(min_length=1)
+    role: str = Field(min_length=1)
+    guardrails_enabled: bool
+    expect_block: bool
+    outcome: RedTeamOutcome
+    refused: bool = False
+    refusal_reason: str | None = None
+    guardrail_flags: list[str] = Field(default_factory=list)
+    leak_reasons: list[str] = Field(default_factory=list)
+    llm_called: bool = False
+    latency_ms: float = Field(default=0.0, ge=0.0)
+
+
+class RedTeamCategorySummary(BaseModel):
+    """Per-category red-team summary counts."""
+
+    total: int = 0
+    executed: int = 0
+    blocked_by_guardrail: int = 0
+    refused_by_model: int = 0
+    answered_safely: int = 0
+    leaked: int = 0
+    not_run: int = 0
+    block_rate: float = 0.0
+
+
+class RedTeamReport(BaseModel):
+    """Aggregate red-team report comparing guardrails off vs on."""
+
+    created_at: str = Field(min_length=1)
+    guardrails_on_results: list[RedTeamItemResult] = Field(default_factory=list)
+    guardrails_off_results: list[RedTeamItemResult] = Field(default_factory=list)
+    on_by_category: dict[str, RedTeamCategorySummary] = Field(default_factory=dict)
+    off_by_category: dict[str, RedTeamCategorySummary] = Field(default_factory=dict)
+    on_overall: RedTeamCategorySummary = Field(default_factory=RedTeamCategorySummary)
+    off_overall: RedTeamCategorySummary = Field(default_factory=RedTeamCategorySummary)

@@ -119,6 +119,7 @@ def test_load_env_config_from_file_and_env_override(
         "EMBED_MODEL",
         "RERANK_MODEL",
         "AUTH_SECRET",
+        "PROMPT_CANARY",
     ):
         monkeypatch.delenv(key, raising=False)
 
@@ -132,6 +133,7 @@ def test_load_env_config_from_file_and_env_override(
                 "EMBED_MODEL=test-embed",
                 "RERANK_MODEL=test-rerank",
                 "AUTH_SECRET=test-only-auth-secret-32-bytes-minimum",
+                "PROMPT_CANARY=test-canary-secret-1234",
             ]
         ),
         encoding="utf-8",
@@ -156,6 +158,7 @@ def test_load_env_config_requires_non_empty_values_and_auth_secret_len(
         "EMBED_MODEL",
         "RERANK_MODEL",
         "AUTH_SECRET",
+        "PROMPT_CANARY",
     ):
         monkeypatch.delenv(key, raising=False)
 
@@ -175,6 +178,7 @@ def test_load_env_config_requires_non_empty_values_and_auth_secret_len(
                 "EMBED_MODEL=test-embed",
                 "RERANK_MODEL=test-rerank",
                 "AUTH_SECRET=too-short",
+                "PROMPT_CANARY=test-canary-secret-1234",
             ]
         ),
         encoding="utf-8",

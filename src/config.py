@@ -33,6 +33,7 @@ class EnvConfig(BaseModel):
     CHROMA_DIR: str = Field(default="chroma_db", min_length=1)
     AUTH_SECRET: str = Field(min_length=32)
     AUTH_DB_PATH: str = Field(default="data/processed/auth.db", min_length=1)
+    PROMPT_CANARY: str = Field(min_length=8)
     UI_ORIGIN: str = Field(default="http://localhost:8501", min_length=1)
 
     @field_validator("CHROMA_DIR", mode="before")
@@ -68,6 +69,7 @@ class EnvConfig(BaseModel):
         "CHROMA_DIR",
         "AUTH_SECRET",
         "AUTH_DB_PATH",
+        "PROMPT_CANARY",
         "UI_ORIGIN",
         mode="before",
     )
@@ -153,6 +155,7 @@ class CorpusConfig(BaseModel):
     rrf_k: int = Field(default=60, gt=0)
     rerank_candidates: int = Field(default=20, gt=0)
     rerank_top_k: int = Field(default=5, gt=0)
+    guardrails_enabled: bool = True
 
     @field_validator("corpus_name")
     @classmethod
