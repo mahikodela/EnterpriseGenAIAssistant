@@ -26,6 +26,9 @@ DEFAULT_RPM_LIMIT: int = 15
 DEFAULT_MAX_RETRIES: int = 4
 DEFAULT_BASE_BACKOFF_SECONDS: float = 1.0
 DEFAULT_MAX_BACKOFF_SECONDS: float = 30.0
+DEFAULT_MAX_RETRY_SECONDS: float = 45.0
+DEFAULT_MAX_OUTPUT_TOKENS: int = 2048
+DEFAULT_THINKING_LEVEL: str = "low"
 RETRYABLE_STATUS_CODES: frozenset[int] = frozenset({429, 503})
 
 _THROTTLE_LOCK = threading.Lock()
@@ -114,20 +117,24 @@ def _extract_token_usage(response: Any) -> dict[str, int] | None:
     if isinstance(usage, dict):
         in_tok = usage.get("prompt_token_count")
         out_tok = usage.get("candidates_token_count")
+        think_tok = usage.get("thoughts_token_count")
         tot_tok = usage.get("total_token_count")
     else:
         in_tok = getattr(usage, "prompt_token_count", None)
         out_tok = getattr(usage, "candidates_token_count", None)
+        think_tok = getattr(usage, "thoughts_token_count", None)
         tot_tok = getattr(usage, "total_token_count", None)
     result: dict[str, int] = {}
     if in_tok is not None:
         result["input_tokens"] = int(in_tok)
     if out_tok is not None:
         result["output_tokens"] = int(out_tok)
+    if think_tok is not None:
+        result["thinking_tokens"] = int(think_tok)
     if tot_tok is not None:
         result["total_tokens"] = int(tot_tok)
     elif in_tok is not None and out_tok is not None:
-        result["total_tokens"] = int(in_tok) + int(out_tok)
+        result["total_tokens"] = int(in_tok) + int(out_tok) + (int(think_tok) if think_tok is not None else 0)
     return result or None
 
 
@@ -145,11 +152,20 @@ class LLMClient:
         max_retries: int = DEFAULT_MAX_RETRIES,
         base_backoff: float = DEFAULT_BASE_BACKOFF_SECONDS,
         max_backoff: float = DEFAULT_MAX_BACKOFF_SECONDS,
+        max_retry_seconds: float | None = None,
+        max_output_tokens: int | None = None,
+        thinking_level: str | None = None,
         client: Any | None = None,
         sleep_fn: Callable[[float], None] = time.sleep,
         monotonic_fn: Callable[[], float] = time.monotonic,
     ) -> None:
-        env_cfg = get_env_config() if (api_key is None or model is None) else None
+        env_cfg = None
+        if api_key is None or model is None or max_retry_seconds is None or max_output_tokens is None or thinking_level is None:
+            try:
+                env_cfg = get_env_config()
+            except ValueError:
+                if api_key is None or model is None:
+                    raise
         self._api_key = api_key if api_key is not None else env_cfg.GEMINI_API_KEY  # type: ignore[union-attr]
         self._model = model if model is not None else env_cfg.GEN_MODEL  # type: ignore[union-attr]
         self._fallback_models = tuple(
@@ -160,11 +176,43 @@ class LLMClient:
         self._max_retries = max_retries
         self._base_backoff = base_backoff
         self._max_backoff = max_backoff
+        self._max_retry_seconds = (
+            float(max_retry_seconds)
+            if max_retry_seconds is not None
+            else (
+                float(env_cfg.LLM_MAX_RETRY_SECONDS)
+                if env_cfg is not None
+                else DEFAULT_MAX_RETRY_SECONDS
+            )
+        )
+        self._max_output_tokens = (
+            int(max_output_tokens)
+            if max_output_tokens is not None
+            else (
+                int(env_cfg.GEN_MAX_OUTPUT_TOKENS)
+                if env_cfg is not None
+                else DEFAULT_MAX_OUTPUT_TOKENS
+            )
+        )
+        raw_thinking = (
+            thinking_level
+            if thinking_level is not None
+            else (
+                env_cfg.GEN_THINKING_LEVEL
+                if env_cfg is not None
+                else DEFAULT_THINKING_LEVEL
+            )
+        )
+        cleaned_thinking = str(raw_thinking).strip().lower()
+        self._thinking_level: str | None = (
+            None if cleaned_thinking in {"", "none", "off"} else cleaned_thinking
+        )
         self._client = client
         self._sleep = sleep_fn
         self._monotonic = monotonic_fn
         self._counter_lock = threading.Lock()
         self._uncached_calls: int = 0
+        self.last_call_metrics: dict[str, Any] = {}
 
     @property
     def model(self) -> str:
@@ -242,6 +290,62 @@ class LLMClient:
                 wait_seconds = max(0.01, 60.0 - (now - _REQUEST_TIMESTAMPS[0]))
             self._sleep(wait_seconds)
 
+    def _build_generation_config(
+        self,
+        *,
+        temperature: float,
+        response_mime_type: str | None,
+    ) -> types.GenerateContentConfig:
+        config_kwargs: dict[str, Any] = {"temperature": temperature}
+        if response_mime_type is not None:
+            config_kwargs["response_mime_type"] = response_mime_type
+        if self._max_output_tokens > 0:
+            config_kwargs["max_output_tokens"] = self._max_output_tokens
+        if self._thinking_level is not None and hasattr(types, "ThinkingConfig"):
+            thinking_enum = getattr(types, "ThinkingLevel", None)
+            upper_level = self._thinking_level.upper()
+            if thinking_enum is not None and hasattr(thinking_enum, upper_level):
+                config_kwargs["thinking_config"] = types.ThinkingConfig(
+                    thinking_level=getattr(thinking_enum, upper_level)
+                )
+        return types.GenerateContentConfig(**config_kwargs)
+
+    def _record_and_log_call(
+        self,
+        *,
+        model_name: str,
+        cached: bool,
+        attempts: int,
+        backoff_seconds: float,
+        final_attempt_seconds: float,
+        usage: dict[str, int] | None,
+    ) -> None:
+        in_tok = usage.get("input_tokens") if usage else None
+        out_tok = usage.get("output_tokens") if usage else None
+        think_tok = usage.get("thinking_tokens") if usage else None
+        self.last_call_metrics = {
+            "model": model_name,
+            "cached": cached,
+            "attempts": attempts,
+            "backoff_seconds": round(backoff_seconds, 3),
+            "final_attempt_seconds": round(final_attempt_seconds, 3),
+            "input_tokens": in_tok,
+            "output_tokens": out_tok,
+            "thinking_tokens": think_tok,
+        }
+        logger.info(
+            "LLM call completed (model=%s, cached=%s, attempts=%d, backoff_seconds=%.3f, "
+            "final_attempt_seconds=%.3f, input_tokens=%s, output_tokens=%s, thinking_tokens=%s)",
+            model_name,
+            cached,
+            attempts,
+            backoff_seconds,
+            final_attempt_seconds,
+            in_tok,
+            out_tok,
+            think_tok,
+        )
+
     def _call_sdk_with_usage(
         self,
         model_name: str,
@@ -253,10 +357,10 @@ class LLMClient:
         with self._counter_lock:
             self._uncached_calls += 1
         client = self._get_client()
-        config_kwargs: dict[str, Any] = {"temperature": temperature}
-        if response_mime_type is not None:
-            config_kwargs["response_mime_type"] = response_mime_type
-        config = types.GenerateContentConfig(**config_kwargs)
+        config = self._build_generation_config(
+            temperature=temperature,
+            response_mime_type=response_mime_type,
+        )
         response = client.models.generate_content(
             model=model_name,
             contents=prompt,
@@ -293,11 +397,24 @@ class LLMClient:
         if use_cache:
             cached = self._read_cache(key)
             if cached is not None:
+                self._record_and_log_call(
+                    model_name=model_name,
+                    cached=True,
+                    attempts=0,
+                    backoff_seconds=0.0,
+                    final_attempt_seconds=0.0,
+                    usage=None,
+                )
                 return cached, True, None
 
+        call_start = self._monotonic()
+        attempts = 0
+        backoff_seconds = 0.0
         last_exc: Exception | None = None
         for attempt in range(self._max_retries + 1):
             self._wait_for_rpm_slot()
+            attempts += 1
+            attempt_start = self._monotonic()
             try:
                 text, usage = self._call_sdk_with_usage(
                     model_name,
@@ -305,6 +422,7 @@ class LLMClient:
                     temperature=temperature,
                     response_mime_type=response_mime_type,
                 )
+                final_attempt_seconds = max(0.0, self._monotonic() - attempt_start)
                 if use_cache:
                     if (
                         response_mime_type == "application/json"
@@ -316,24 +434,57 @@ class LLMClient:
                         )
                     else:
                         self._write_cache(key, model_name, text)
+                self._record_and_log_call(
+                    model_name=model_name,
+                    cached=False,
+                    attempts=attempts,
+                    backoff_seconds=backoff_seconds,
+                    final_attempt_seconds=final_attempt_seconds,
+                    usage=usage,
+                )
                 return text, False, usage
             except Exception as exc:  # noqa: BLE001 — inspect SDK error codes cleanly
                 last_exc = exc
+                attempt_elapsed = max(0.0, self._monotonic() - attempt_start)
+                total_elapsed = max(0.0, self._monotonic() - call_start)
                 if not _is_retryable_error(exc) or attempt >= self._max_retries:
+                    self._record_and_log_call(
+                        model_name=model_name,
+                        cached=False,
+                        attempts=attempts,
+                        backoff_seconds=backoff_seconds,
+                        final_attempt_seconds=attempt_elapsed,
+                        usage=None,
+                    )
                     raise
-                delay = min(
+                raw_delay = min(
                     self._max_backoff,
                     self._base_backoff * (2**attempt) + random.uniform(0.0, 0.25),
                 )
+                remaining_budget = self._max_retry_seconds - total_elapsed
+                if remaining_budget <= 0.0 or raw_delay > remaining_budget:
+                    self._record_and_log_call(
+                        model_name=model_name,
+                        cached=False,
+                        attempts=attempts,
+                        backoff_seconds=backoff_seconds,
+                        final_attempt_seconds=attempt_elapsed,
+                        usage=None,
+                    )
+                    raise TimeoutError(
+                        f"LLM retry budget ({self._max_retry_seconds:.1f}s) exceeded after "
+                        f"{attempts} attempt(s)"
+                    ) from exc
                 logger.warning(
                     "Retryable LLM error on model=%s (attempt %d/%d): %s; sleeping %.2fs",
                     model_name,
                     attempt + 1,
                     self._max_retries,
                     type(exc).__name__,
-                    delay,
+                    raw_delay,
                 )
-                self._sleep(delay)
+                self._sleep(raw_delay)
+                backoff_seconds += raw_delay
 
         assert last_exc is not None
         raise last_exc

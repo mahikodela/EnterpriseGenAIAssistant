@@ -2,19 +2,17 @@
 
 | Run | Config | Mode | Valid | Errors | Hit@5 | MRR | Recall@5 | CandRecall@20 | Faithfulness | Relevancy | Refusal Acc | p50 ms | p95 ms |
 | --- | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| dense_only_20261220T065555Z | dense_only | retrieval_only | 10 | 0 | 1.000 | 1.000 | 1.000 | 1.000 | N/A | N/A | N/A | 44.6 | 10756.9 |
-| hybrid_20261220T065610Z | hybrid | retrieval_only | 10 | 0 | 1.000 | 1.000 | 1.000 | 1.000 | N/A | N/A | N/A | 45.1 | 9843.7 |
-| hybrid_rerank_20261220T065625Z | hybrid_rerank | retrieval_only | 10 | 0 | 1.000 | 1.000 | 1.000 | 1.000 | N/A | N/A | N/A | 1503.0 | 56822.6 |
-| hybrid_rerank_rewrite_20261220T065738Z | hybrid_rerank_rewrite | retrieval_only | 10 | 0 | 1.000 | 1.000 | 1.000 | 1.000 | N/A | N/A | N/A | 1433.9 | 13736.5 |
+| dense_only_20261220T090814Z | dense_only | retrieval_only | 11 | 0 | 0.800 | 0.800 | 0.800 | 0.800 | N/A | N/A | N/A | 18.4 | 17276.6 |
+| hybrid_20261220T090837Z | hybrid | retrieval_only | 11 | 0 | 0.800 | 0.800 | 0.800 | 1.000 | N/A | N/A | N/A | 26.8 | 14140.2 |
+| hybrid_rerank_20261220T090855Z | hybrid_rerank | retrieval_only | 11 | 0 | 1.000 | 1.000 | 1.000 | 1.000 | N/A | N/A | N/A | 3550.7 | 22533.3 |
 
 ## Models
 
 | Config | Run | Embed Model | Rerank Model | Retrieval Only | Created (UTC) |
 | --- | --- | --- | --- | --- | --- |
-| dense_only | dense_only_20261220T065555Z | `BAAI/bge-small-en-v1.5` | `none` | True | 2026-12-20T06:56:06Z |
-| hybrid | hybrid_20261220T065610Z | `BAAI/bge-small-en-v1.5` | `none` | True | 2026-12-20T06:56:20Z |
-| hybrid_rerank | hybrid_rerank_20261220T065625Z | `BAAI/bge-small-en-v1.5` | `cross-encoder/ms-marco-MiniLM-L-6-v2` | True | 2026-12-20T06:57:34Z |
-| hybrid_rerank_rewrite | hybrid_rerank_rewrite_20261220T065738Z | `BAAI/bge-small-en-v1.5` | `cross-encoder/ms-marco-MiniLM-L-6-v2` | True | 2026-12-20T06:58:05Z |
+| dense_only | dense_only_20261220T090814Z | `BAAI/bge-small-en-v1.5` | `none` | True | 2026-12-20T09:08:31Z |
+| hybrid | hybrid_20261220T090837Z | `BAAI/bge-small-en-v1.5` | `none` | True | 2026-12-20T09:08:52Z |
+| hybrid_rerank | hybrid_rerank_20261220T090855Z | `BAAI/bge-small-en-v1.5` | `cross-encoder/ms-marco-MiniLM-L-6-v2` | True | 2026-12-20T09:09:52Z |
 
 ## Per-Metric Category Breakdown
 
@@ -22,43 +20,38 @@
 
 | Config | factual | multi_doc | structured | OVERALL |
 | --- | ---: | ---: | ---: | ---: |
-| dense_only | 1.000 (2/2) | 1.000 (1/1) | 1.000 (1/1) | 1.000 (4/4) |
-| hybrid | 1.000 (2/2) | 1.000 (1/1) | 1.000 (1/1) | 1.000 (4/4) |
-| hybrid_rerank | 1.000 (2/2) | 1.000 (1/1) | 1.000 (1/1) | 1.000 (4/4) |
-| hybrid_rerank_rewrite | 1.000 (2/2) | 1.000 (1/1) | 1.000 (1/1) | 1.000 (4/4) |
+| dense_only | 0.667 (2/3) | 1.000 (1/1) | 1.000 (1/1) | 0.800 (4/5) |
+| hybrid | 0.667 (2/3) | 1.000 (1/1) | 1.000 (1/1) | 0.800 (4/5) |
+| hybrid_rerank | 1.000 (3/3) | 1.000 (1/1) | 1.000 (1/1) | 1.000 (5/5) |
 
 ### MRR
 
 | Config | factual | multi_doc | structured | OVERALL |
 | --- | ---: | ---: | ---: | ---: |
-| dense_only | 1.000 (n=2) | 1.000 (n=1) | 1.000 (n=1) | 1.000 (n=4) |
-| hybrid | 1.000 (n=2) | 1.000 (n=1) | 1.000 (n=1) | 1.000 (n=4) |
-| hybrid_rerank | 1.000 (n=2) | 1.000 (n=1) | 1.000 (n=1) | 1.000 (n=4) |
-| hybrid_rerank_rewrite | 1.000 (n=2) | 1.000 (n=1) | 1.000 (n=1) | 1.000 (n=4) |
+| dense_only | 0.667 (n=3) | 1.000 (n=1) | 1.000 (n=1) | 0.800 (n=5) |
+| hybrid | 0.667 (n=3) | 1.000 (n=1) | 1.000 (n=1) | 0.800 (n=5) |
+| hybrid_rerank | 1.000 (n=3) | 1.000 (n=1) | 1.000 (n=1) | 1.000 (n=5) |
 
 ### Recall@5
 
 | Config | factual | multi_doc | structured | OVERALL |
 | --- | ---: | ---: | ---: | ---: |
-| dense_only | 1.000 (2/2) | 1.000 (2/2) | 1.000 (1/1) | 1.000 (5/5) |
-| hybrid | 1.000 (2/2) | 1.000 (2/2) | 1.000 (1/1) | 1.000 (5/5) |
-| hybrid_rerank | 1.000 (2/2) | 1.000 (2/2) | 1.000 (1/1) | 1.000 (5/5) |
-| hybrid_rerank_rewrite | 1.000 (2/2) | 1.000 (2/2) | 1.000 (1/1) | 1.000 (5/5) |
+| dense_only | 0.667 (2/3) | 1.000 (2/2) | 1.000 (1/1) | 0.800 (5/6) |
+| hybrid | 0.667 (2/3) | 1.000 (2/2) | 1.000 (1/1) | 0.800 (5/6) |
+| hybrid_rerank | 1.000 (3/3) | 1.000 (2/2) | 1.000 (1/1) | 1.000 (6/6) |
 
 ### Candidate Recall@20
 
 | Config | factual | multi_doc | structured | OVERALL |
 | --- | ---: | ---: | ---: | ---: |
-| dense_only | 1.000 (2/2) | 1.000 (2/2) | 1.000 (1/1) | 1.000 (5/5) |
-| hybrid | 1.000 (2/2) | 1.000 (2/2) | 1.000 (1/1) | 1.000 (5/5) |
-| hybrid_rerank | 1.000 (2/2) | 1.000 (2/2) | 1.000 (1/1) | 1.000 (5/5) |
-| hybrid_rerank_rewrite | 1.000 (2/2) | 1.000 (2/2) | 1.000 (1/1) | 1.000 (5/5) |
+| dense_only | 0.667 (2/3) | 1.000 (2/2) | 1.000 (1/1) | 0.800 (5/6) |
+| hybrid | 1.000 (3/3) | 1.000 (2/2) | 1.000 (1/1) | 1.000 (6/6) |
+| hybrid_rerank | 1.000 (3/3) | 1.000 (2/2) | 1.000 (1/1) | 1.000 (6/6) |
 
 ## Mean Per-Stage Latency (ms)
 
-| Config | rewrite | dense | bm25 | fusion | rerank | p50 Total | p95 Total |
-| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| dense_only | - | 1112.38 | - | - | - | 44.56 | 10756.89 |
-| hybrid | - | 1016.32 | 7.51 | 0.46 | - | 45.10 | 9843.68 |
-| hybrid_rerank | - | 1046.02 | 7.28 | 0.50 | 5891.07 | 1503.05 | 56822.59 |
-| hybrid_rerank_rewrite | 0.00 | 1070.78 | 7.91 | 0.50 | 1519.59 | 1433.87 | 13736.47 |
+| Config | dense | bm25 | fusion | rerank | p50 Total | p95 Total |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| dense_only | 1587.53 | - | - | - | 18.43 | 17276.63 |
+| hybrid | 1303.78 | 4.77 | 0.28 | - | 26.75 | 14140.18 |
+| hybrid_rerank | 1568.79 | 9.58 | 0.79 | 3618.08 | 3550.67 | 22533.28 |

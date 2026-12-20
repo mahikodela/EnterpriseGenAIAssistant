@@ -63,7 +63,10 @@ CREATE TABLE IF NOT EXISTS traces (
     cached INTEGER NOT NULL DEFAULT 0,
     input_tokens INTEGER,
     output_tokens INTEGER,
+    thinking_tokens INTEGER,
     total_tokens INTEGER,
+    attempts INTEGER,
+    backoff_seconds REAL,
     stage_latencies_json TEXT NOT NULL,
     total_latency_ms REAL NOT NULL
 );
@@ -98,6 +101,18 @@ class TraceStore:
         self._db_path.parent.mkdir(parents=True, exist_ok=True)
         with self._connect() as conn:
             conn.executescript(_SCHEMA_SQL)
+            existing_cols = {
+                row["name"]
+                for row in conn.execute("PRAGMA table_info(traces)").fetchall()
+            }
+            for col_name, col_type in (
+                ("thinking_tokens", "INTEGER"),
+                ("attempts", "INTEGER"),
+                ("backoff_seconds", "REAL"),
+            ):
+                if col_name not in existing_cols:
+                    conn.execute(f"ALTER TABLE traces ADD COLUMN {col_name} {col_type}")
+            conn.commit()
 
     @property
     def db_path(self) -> Path:
@@ -125,6 +140,9 @@ class TraceStore:
         input_tokens: int | None,
         output_tokens: int | None,
         total_tokens: int | None,
+        thinking_tokens: int | None = None,
+        attempts: int | None = None,
+        backoff_seconds: float | None = None,
         stage_latencies_ms: dict[str, float],
         total_latency_ms: float,
         timestamp: str | None = None,
@@ -137,10 +155,11 @@ class TraceStore:
                 INSERT INTO traces (
                     trace_id, timestamp, role, config_name, redacted_question,
                     retrieved_chunks_json, guardrail_flags_json, refusal_reason,
-                    model_used, cached, input_tokens, output_tokens, total_tokens,
-                    stage_latencies_json, total_latency_ms
+                    model_used, cached, input_tokens, output_tokens, thinking_tokens,
+                    total_tokens, attempts, backoff_seconds, stage_latencies_json,
+                    total_latency_ms
                 )
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT(trace_id) DO UPDATE SET
                     timestamp = excluded.timestamp,
                     role = excluded.role,
@@ -153,7 +172,10 @@ class TraceStore:
                     cached = excluded.cached,
                     input_tokens = excluded.input_tokens,
                     output_tokens = excluded.output_tokens,
+                    thinking_tokens = excluded.thinking_tokens,
                     total_tokens = excluded.total_tokens,
+                    attempts = excluded.attempts,
+                    backoff_seconds = excluded.backoff_seconds,
                     stage_latencies_json = excluded.stage_latencies_json,
                     total_latency_ms = excluded.total_latency_ms
                 """,
@@ -170,7 +192,10 @@ class TraceStore:
                     1 if cached else 0,
                     input_tokens,
                     output_tokens,
+                    thinking_tokens,
                     total_tokens,
+                    attempts,
+                    backoff_seconds,
                     json.dumps(stage_latencies_ms, sort_keys=True),
                     float(total_latency_ms),
                 ),

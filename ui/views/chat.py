@@ -153,6 +153,12 @@ def render_chat_page() -> None:
                 else:
                     st.error(f"Request failed ({exc.response.status_code}).")
                 return
+            except httpx.TimeoutException:
+                st.warning(
+                    "The model is slow right now. Please ask the same question again "
+                    "in a minute; the answer may already be saved."
+                )
+                return
             except Exception as exc:  # noqa: BLE001
                 st.error(f"Request failed: {exc}")
                 return

@@ -221,10 +221,12 @@ def _record_trace_sink(
     stage_latencies_ms: dict[str, float],
     cached: bool,
     token_usage: dict[str, int] | None,
+    llm_metrics: dict[str, Any] | None = None,
 ) -> AnswerResponse:
     if trace_sink is not None:
         safe_question = redact_pii(redacted_question)[0] if redacted_question else ""
         flags = list(response.metadata.get("guardrail_flags") or [])
+        metrics = llm_metrics or {}
         trace_sink.update(
             {
                 "trace_id": response.trace_id,
@@ -237,7 +239,10 @@ def _record_trace_sink(
                 "cached": cached,
                 "input_tokens": token_usage.get("input_tokens") if token_usage else None,
                 "output_tokens": token_usage.get("output_tokens") if token_usage else None,
+                "thinking_tokens": token_usage.get("thinking_tokens") if token_usage else None,
                 "total_tokens": token_usage.get("total_tokens") if token_usage else None,
+                "attempts": metrics.get("attempts"),
+                "backoff_seconds": metrics.get("backoff_seconds"),
                 "stage_latencies_ms": dict(stage_latencies_ms),
                 "total_latency_ms": response.latency_ms,
             }
@@ -260,6 +265,7 @@ def answer_question(
     secrets: Sequence[str] = (),
     trace_sink: dict[str, Any] | None = None,
     retrieval_stage_latencies: dict[str, float] | None = None,
+    retrieval_dense_scores: Sequence[float] | None = None,
 ) -> AnswerResponse:
     """Execute input-guard -> retrieve -> prompt -> generate -> cite/output-guard pipeline."""
     start = time.perf_counter()
@@ -324,6 +330,8 @@ def answer_question(
         stage_latencies_ms["retrieval"] = round((time.perf_counter() - ret_start) * 1000.0, 2)
 
     top_score = _extract_dense_gate_score(retrieved)
+    if retrieval_dense_scores:
+        top_score = max(top_score, max(float(s) for s in retrieval_dense_scores))
     confidence = max(0.0, min(1.0, float(top_score)))
 
     if not retrieved or top_score < cfg.refusal_score_threshold:
@@ -379,6 +387,7 @@ def answer_question(
         base_meta["model"] = model_used
 
     gen_start = time.perf_counter()
+    llm_metrics: dict[str, Any] | None = None
     try:
         gen_with_meta = getattr(llm, "generate_with_metadata", None)
         gen_with_model = getattr(llm, "generate_with_model", None)
@@ -392,10 +401,24 @@ def answer_question(
             )
         else:
             raw_output = llm.generate(prompt, response_mime_type="application/json")
+        raw_metrics = getattr(llm, "last_call_metrics", None)
+        if isinstance(raw_metrics, dict) and raw_metrics:
+            llm_metrics = dict(raw_metrics)
+            if "attempts" in llm_metrics:
+                base_meta["attempts"] = llm_metrics["attempts"]
+            if "backoff_seconds" in llm_metrics:
+                base_meta["backoff_seconds"] = llm_metrics["backoff_seconds"]
         if model_used:
             base_meta["model"] = model_used
     except Exception as exc:  # noqa: BLE001 — return structured refusal instead of HTTP 500
         stage_latencies_ms["generation"] = round((time.perf_counter() - gen_start) * 1000.0, 2)
+        raw_metrics = getattr(llm, "last_call_metrics", None)
+        if isinstance(raw_metrics, dict) and raw_metrics:
+            llm_metrics = dict(raw_metrics)
+            if "attempts" in llm_metrics:
+                base_meta["attempts"] = llm_metrics["attempts"]
+            if "backoff_seconds" in llm_metrics:
+                base_meta["backoff_seconds"] = llm_metrics["backoff_seconds"]
         reason, user_msg = _classify_llm_failure(exc)
         logger.warning(
             "LLM generation failed (trace_id=%s, error_type=%s, reason=%s)",
@@ -423,6 +446,7 @@ def answer_question(
             stage_latencies_ms=stage_latencies_ms,
             cached=False,
             token_usage=None,
+            llm_metrics=llm_metrics,
         )
 
     stage_latencies_ms["generation"] = round((time.perf_counter() - gen_start) * 1000.0, 2)
@@ -448,6 +472,7 @@ def answer_question(
             stage_latencies_ms=stage_latencies_ms,
             cached=llm_cached,
             token_usage=token_usage,
+            llm_metrics=llm_metrics,
         )
 
     try:
@@ -474,6 +499,7 @@ def answer_question(
             stage_latencies_ms=stage_latencies_ms,
             cached=llm_cached,
             token_usage=token_usage,
+            llm_metrics=llm_metrics,
         )
 
     can_answer = bool(payload.get("can_answer", False))
@@ -519,6 +545,7 @@ def answer_question(
             stage_latencies_ms=stage_latencies_ms,
             cached=llm_cached,
             token_usage=token_usage,
+            llm_metrics=llm_metrics,
         )
 
     allowed_set = set(allowed_levels)
@@ -589,4 +616,5 @@ def answer_question(
         stage_latencies_ms=stage_latencies_ms,
         cached=llm_cached,
         token_usage=token_usage,
+        llm_metrics=llm_metrics,
     )

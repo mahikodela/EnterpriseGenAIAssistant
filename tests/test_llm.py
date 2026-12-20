@@ -254,3 +254,165 @@ def test_llm_fallback_models_record_model_used_and_log(
     assert resp.metadata["model"] == "fallback-model-1"
     assert [c["model"] for c in models.calls] == ["primary-model", "fallback-model-1"]
     assert "fallback-model-1" in caplog.text
+
+
+def test_thinking_output_caps_instrumentation_retry_budget_and_truncated_json(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import logging
+    from google.genai import types
+    from src.api.main import build_pipeline
+    from src.config import CorpusConfig, DemoUserConfig, RawPathsConfig, clear_config_cache
+    from src.obs.tracing import TraceStore
+    from src.schemas import Chunk, QueryRequest, RetrievedChunk
+
+    reset_rate_limiter()
+    monkeypatch.setenv("GEMINI_API_KEY", "test-key")
+    monkeypatch.setenv("GEN_MODEL", "gemini-3.5-flash")
+    monkeypatch.setenv("JUDGE_MODEL", "test-judge")
+    monkeypatch.setenv("EMBED_MODEL", "test-embed")
+    monkeypatch.setenv("RERANK_MODEL", "test-rerank")
+    monkeypatch.setenv("AUTH_SECRET", "test-only-auth-secret-at-least-32-bytes-long")
+    monkeypatch.setenv("PROMPT_CANARY", "test_canary_instr_1234")
+    monkeypatch.setenv("GEN_THINKING_LEVEL", "minimal")
+    monkeypatch.setenv("GEN_MAX_OUTPUT_TOKENS", "3072")
+    monkeypatch.setenv("LLM_MAX_RETRY_SECONDS", "5")
+    clear_config_cache()
+
+    secret_prompt_marker = "SECRET_PROMPT_TEXT_MUST_NEVER_BE_LOGGED"
+    sdk_calls: list[dict[str, object]] = []
+
+    class _InstrModels:
+        def generate_content(self, *, model: str, contents: str, config: object) -> object:
+            sdk_calls.append({"model": model, "contents": contents, "config": config})
+            if len(sdk_calls) == 1:
+                raise _RateLimitError(503, "503 UNAVAILABLE")
+            return SimpleNamespace(
+                text='{"answer": "Buddies help new hires [1].", "cited": [1], "can_answer": true}',
+                usage_metadata=SimpleNamespace(
+                    prompt_token_count=100,
+                    candidates_token_count=20,
+                    thoughts_token_count=45,
+                    total_token_count=165,
+                ),
+            )
+
+    clock = [1000.0]
+
+    def _fake_mono() -> float:
+        return clock[0]
+
+    def _fake_sleep(secs: float) -> None:
+        clock[0] += secs
+
+    llm = LLMClient(
+        cache_dir=tmp_path / "llm_cache",
+        client=SimpleNamespace(models=_InstrModels()),
+        base_backoff=1.0,
+        sleep_fn=_fake_sleep,
+        monotonic_fn=_fake_mono,
+    )
+    cfg = CorpusConfig(
+        corpus_name="cap_test",
+        raw_paths=RawPathsConfig(unstructured=[str(tmp_path)], structured=[]),
+        folder_to_access_level={"pub": "public"},
+        roles={"employee": ["public"]},
+        demo_users=[DemoUserConfig(username="e", password="p", role="employee")],
+        structured_sources=[],
+        refusal_score_threshold=0.2,
+        chunk_size=384,
+        chunk_overlap=48,
+    )
+    chunk = Chunk(
+        id="c1",
+        text=f"Onboarding > Buddies\n\n{secret_prompt_marker} Buddies help new hires.",
+        source="pub/buddies.md",
+        section="Buddies",
+        doc_type="md",
+        access_level="public",
+        content_hash="h1",
+        metadata={"title": "Onboarding"},
+    )
+    traces_db = tmp_path / "traces.db"
+    pipe = build_pipeline(
+        "dense_only",
+        corpus_config=cfg,
+        vector_store=SimpleNamespace(count=lambda: 1, embed_model="fake-embed"),  # type: ignore[arg-type]
+        llm=llm,
+        auth_db_path=tmp_path / "auth.db",
+        auth_secret="test-only-auth-secret-at-least-32-bytes-long",
+        traces_db_path=traces_db,
+        prompt_canary="test_canary_instr_1234",
+    )
+    pipe.retriever = lambda _q, _k, _lvls: [
+        RetrievedChunk(chunk=chunk, score=0.9, retriever="dense")
+    ]
+
+    with caplog.at_level(logging.INFO):
+        req = QueryRequest.model_validate(
+            {"question": "How do buddies help?", "role": "employee"},
+            context={"corpus_config": cfg},
+        )
+        resp = pipe.query(req)
+
+    assert resp.refused is False
+    gen_cfg = sdk_calls[0]["config"]
+    assert gen_cfg.max_output_tokens == 3072  # type: ignore[attr-defined]
+    assert gen_cfg.thinking_config is not None  # type: ignore[attr-defined]
+    assert gen_cfg.thinking_config.thinking_level == types.ThinkingLevel.MINIMAL  # type: ignore[attr-defined]
+    assert resp.metadata["attempts"] == 2
+    assert resp.metadata["backoff_seconds"] >= 1.0
+    assert "attempts=2" in caplog.text
+    assert "thinking_tokens=45" in caplog.text
+    assert secret_prompt_marker not in caplog.text
+    assert "test_canary_instr_1234" not in caplog.text
+
+    trace_row = TraceStore(traces_db).get_trace_row(resp.trace_id)
+    assert trace_row is not None
+    assert trace_row["attempts"] == 2
+    assert trace_row["backoff_seconds"] >= 1.0
+    assert trace_row["thinking_tokens"] == 45
+
+    # Total retry budget exceeded -> quick llm_unavailable refusal
+    budget_clock = [0.0]
+
+    def _slow_mono() -> float:
+        budget_clock[0] += 0.2
+        return budget_clock[0]
+
+    def _budget_sleep(secs: float) -> None:
+        budget_clock[0] += secs
+
+    timeout_sdk, _ = _make_fake_sdk(
+        [_RateLimitError(503, "503 UNAVAILABLE") for _ in range(5)]
+    )
+    capped_llm = LLMClient(
+        api_key="test-key",
+        model="gemini-3.5-flash",
+        cache_dir=tmp_path / "llm_cache2",
+        client=timeout_sdk,
+        base_backoff=2.0,
+        max_retries=4,
+        max_retry_seconds=3.0,
+        sleep_fn=_budget_sleep,
+        monotonic_fn=_slow_mono,
+    )
+    pipe.llm = capped_llm
+    cap_resp = pipe.query(req)
+    assert cap_resp.refused is True
+    assert cap_resp.refusal_reason == "llm_unavailable"
+    assert capped_llm.last_call_metrics["attempts"] == 2
+    assert capped_llm.last_call_metrics["backoff_seconds"] <= 2.5
+    assert budget_clock[0] < 4.2
+
+    # Truncated JSON output due to output cap -> invalid_llm_json refusal (never crashes)
+    trunc_sdk, _ = _make_fake_sdk(['{"answer": "Partial answer cut mid-sen'])
+    pipe.llm = LLMClient(
+        api_key="test-key",
+        model="gemini-3.5-flash",
+        cache_dir=tmp_path / "llm_cache3",
+        client=trunc_sdk,
+    )
+    trunc_resp = pipe.query(req)
+    assert trunc_resp.refused is True
+    assert trunc_resp.refusal_reason == "invalid_llm_json"

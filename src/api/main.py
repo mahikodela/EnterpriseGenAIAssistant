@@ -28,6 +28,7 @@ from src.generation.answer import (
     LLMGenerator,
     QueryRewriterFn,
     RetrieverFn,
+    _extract_dense_gate_score,
     answer_question,
 )
 from src.generation.llm import LLMClient
@@ -61,6 +62,7 @@ SUPPORTED_PIPELINE_CONFIGS: tuple[str, ...] = (
     "hybrid_rerank",
     "hybrid_rerank_rewrite",
 )
+DEFAULT_API_CONFIG: str = "hybrid_rerank"
 
 
 class FeedbackRateLimiter:
@@ -118,6 +120,7 @@ class RAGPipeline:
     query_rewriter: QueryRewriterFn | None = None
     _stage_retriever: Any = field(default=None, repr=False)
     _default_retriever: RetrieverFn | None = field(default=None, repr=False)
+    _reranker: Reranker | None = field(default=None, repr=False)
     embed_model: str = ""
     rerank_model: str = ""
     guardrails_enabled: bool = True
@@ -125,6 +128,17 @@ class RAGPipeline:
     secrets: tuple[str, ...] = field(default=(), repr=False)
     trace_store: TraceStore | None = None
     feedback_limiter: FeedbackRateLimiter = field(default_factory=FeedbackRateLimiter)
+
+    def warm_up(self) -> None:
+        """Pre-load local embedding and reranker models with zero LLM calls."""
+        embedder = getattr(self.vector_store, "_embedder", None)
+        encode_fn = getattr(embedder, "encode", None)
+        if callable(encode_fn):
+            encode_fn(["warmup"], show_progress_bar=False)
+        if self._reranker is not None and getattr(self._reranker, "_predict_fn", None) is None:
+            self._reranker._get_model()
+        warm_role = self.corpus_config.lowest_privilege_role()
+        self.retrieve_with_stages("warmup", role=warm_role, k=1)
 
     def retrieve_with_stages(
         self,
@@ -155,6 +169,7 @@ class RAGPipeline:
     def query(self, request: QueryRequest) -> AnswerResponse:
         """Execute end-to-end grounded retrieval, answer generation, and safe trace logging."""
         stage_latencies: dict[str, float] = {}
+        pool_dense_scores: list[float] = []
         trace_sink: dict[str, Any] = {}
 
         def _timed_retrieve(
@@ -168,6 +183,9 @@ class RAGPipeline:
                     q, limit, allowed_levels, (), run_rewrite=False
                 )
                 stage_latencies.update(stage_out.stage_latencies_ms)
+                pool_dense = _extract_dense_gate_score(stage_out.fused_pool)
+                if pool_dense > 0.0:
+                    pool_dense_scores.append(pool_dense)
                 return stage_out.results
             ret_start = time.perf_counter()
             results = self.retriever(q, limit, allowed_levels)
@@ -196,6 +214,7 @@ class RAGPipeline:
             secrets=self.secrets,
             trace_sink=trace_sink,
             retrieval_stage_latencies=stage_latencies,
+            retrieval_dense_scores=pool_dense_scores,
         )
         if self.trace_store is not None and trace_sink:
             self.trace_store.log_trace_safely(
@@ -414,6 +433,7 @@ def build_pipeline(
         query_rewriter=active_rewriter,
         _stage_retriever=_stage_retrieve,
         _default_retriever=_retrieve,
+        _reranker=active_reranker,
         embed_model=(
             getattr(store, "embed_model", "")
             or (env_cfg.EMBED_MODEL if env_cfg is not None else "")
@@ -437,19 +457,26 @@ def _resolve_ui_origin(ui_origin: str | None) -> str:
 def create_app(
     pipeline: RAGPipeline | None = None,
     *,
+    config_name: str = DEFAULT_API_CONFIG,
     ui_origin: str | None = None,
 ) -> FastAPI:
-    """Create the FastAPI app, validating AUTH_SECRET and seeding auth DB at startup."""
+    """Create the FastAPI app, validating AUTH_SECRET, seeding auth DB, and warming local models."""
     holder: dict[str, RAGPipeline | None] = {"pipeline": pipeline}
 
     def get_pipeline() -> RAGPipeline:
         if holder["pipeline"] is None:
-            holder["pipeline"] = build_pipeline(enable_model_fallbacks=True)
+            holder["pipeline"] = build_pipeline(
+                config_name=config_name, enable_model_fallbacks=True
+            )
         return holder["pipeline"]  # type: ignore[return-value]
 
     @asynccontextmanager
     async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
-        get_pipeline()
+        active = get_pipeline()
+        try:
+            active.warm_up()
+        except Exception as exc:  # noqa: BLE001 — log warning rather than crashing if test store is empty
+            logger.warning("Startup warm-up skipped (%s)", type(exc).__name__)
         yield
 
     application = FastAPI(
@@ -473,6 +500,7 @@ def create_app(
         active = get_pipeline()
         return {
             "status": "ok",
+            "config": active.config_name,
             "corpus_name": active.corpus_config.corpus_name,
             "indexed_chunks": active.vector_store.count(),
         }

@@ -26,6 +26,9 @@ class EnvConfig(BaseModel):
     GEMINI_API_KEY: str = Field(min_length=1)
     GEN_MODEL: str = Field(min_length=1)
     GEN_MODEL_FALLBACKS: str = ""
+    GEN_THINKING_LEVEL: str = "low"
+    GEN_MAX_OUTPUT_TOKENS: int = Field(default=2048, gt=0)
+    LLM_MAX_RETRY_SECONDS: float = Field(default=45.0, gt=0)
     JUDGE_MODEL: str = Field(min_length=1)
     EMBED_MODEL: str = Field(min_length=1)
     RERANK_MODEL: str = Field(min_length=1)
@@ -59,6 +62,36 @@ class EnvConfig(BaseModel):
         """Fallback to default data/processed/traces.db if TRACES_DB_PATH is blank."""
         if value is None or (isinstance(value, str) and not value.strip()):
             return "data/processed/traces.db"
+        return value
+
+    @field_validator("GEN_THINKING_LEVEL", mode="before")
+    @classmethod
+    def validate_thinking_level(cls, value: Any) -> str:
+        """Normalize GEN_THINKING_LEVEL to a valid Gemini thinking level or 'none'."""
+        if value is None or (isinstance(value, str) and not value.strip()):
+            return "low"
+        cleaned = str(value).strip().lower()
+        allowed = {"minimal", "low", "medium", "high", "xhigh", "none", "off"}
+        if cleaned not in allowed:
+            raise ValueError(
+                f"Invalid GEN_THINKING_LEVEL {value!r}. Expected one of: {sorted(allowed)}"
+            )
+        return cleaned
+
+    @field_validator("GEN_MAX_OUTPUT_TOKENS", mode="before")
+    @classmethod
+    def default_max_output_tokens_if_blank(cls, value: Any) -> Any:
+        """Fallback to 2048 if GEN_MAX_OUTPUT_TOKENS is unset or blank."""
+        if value is None or (isinstance(value, str) and not value.strip()):
+            return 2048
+        return value
+
+    @field_validator("LLM_MAX_RETRY_SECONDS", mode="before")
+    @classmethod
+    def default_max_retry_seconds_if_blank(cls, value: Any) -> Any:
+        """Fallback to 45.0 if LLM_MAX_RETRY_SECONDS is unset or blank."""
+        if value is None or (isinstance(value, str) and not value.strip()):
+            return 45.0
         return value
 
     @field_validator("UI_ORIGIN", mode="before")

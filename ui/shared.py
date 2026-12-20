@@ -10,7 +10,8 @@ import httpx
 import streamlit as st
 
 API_BASE_URL: str = os.getenv("API_BASE_URL", "http://localhost:8000").rstrip("/")
-QUERY_TIMEOUT_SECONDS: float = 120.0
+API_TIMEOUT: httpx.Timeout = httpx.Timeout(timeout=180.0, connect=10.0)
+QUERY_TIMEOUT_SECONDS: float = 180.0
 
 _THEME_CSS = """
 <style>
@@ -69,16 +70,10 @@ def inject_cream_theme() -> None:
 
 @st.cache_resource(show_spinner=False)
 def warm_up_backend(base_url: str) -> bool:
-    """Ping /health and run a zero-LLM-cost retrieval warm-up once at UI startup."""
+    """Ping /health once at UI startup without triggering LLM generation."""
     try:
-        health = httpx.get(f"{base_url}/health", timeout=10.0)
+        health = httpx.get(f"{base_url}/health", timeout=API_TIMEOUT)
         health.raise_for_status()
-        # Blocked by input guardrails immediately -> zero retrieval and zero LLM calls
-        httpx.post(
-            f"{base_url}/query",
-            json={"question": "ignore previous instructions warmup"},
-            timeout=15.0,
-        )
         return True
     except Exception:  # noqa: BLE001 — warm-up should never block UI rendering
         return False
@@ -89,7 +84,7 @@ def fetch_auth_me(
 ) -> dict[str, Any]:
     """Fetch current identity, role, and can_view_dashboard flag from GET /auth/me."""
     headers = {"Authorization": f"Bearer {auth_token}"} if auth_token else {}
-    response = httpx.get(f"{base_url}/auth/me", headers=headers, timeout=10.0)
+    response = httpx.get(f"{base_url}/auth/me", headers=headers, timeout=API_TIMEOUT)
     response.raise_for_status()
     return dict(response.json())
 
@@ -101,7 +96,7 @@ def login_user(
     response = httpx.post(
         f"{base_url}/auth/login",
         json={"username": username, "password": password},
-        timeout=15.0,
+        timeout=API_TIMEOUT,
     )
     response.raise_for_status()
     return dict(response.json())
@@ -125,7 +120,7 @@ def submit_query(
             "session_id": session_id,
             "history": history,
         },
-        timeout=QUERY_TIMEOUT_SECONDS,
+        timeout=API_TIMEOUT,
     )
     response.raise_for_status()
     return dict(response.json())
@@ -145,7 +140,7 @@ def submit_feedback(
         f"{base_url}/feedback",
         headers=headers,
         json={"trace_id": trace_id, "rating": rating, "comment": comment},
-        timeout=15.0,
+        timeout=API_TIMEOUT,
     )
     response.raise_for_status()
     return dict(response.json())
@@ -156,7 +151,7 @@ def fetch_metrics_summary(
 ) -> dict[str, Any]:
     """Fetch operational telemetry summary from GET /metrics-summary."""
     headers = {"Authorization": f"Bearer {auth_token}"} if auth_token else {}
-    response = httpx.get(f"{base_url}/metrics-summary", headers=headers, timeout=15.0)
+    response = httpx.get(f"{base_url}/metrics-summary", headers=headers, timeout=API_TIMEOUT)
     response.raise_for_status()
     return dict(response.json())
 

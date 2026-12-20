@@ -750,10 +750,10 @@ def test_runner_via_api_omits_role_in_body_and_skips_retrieval_metrics(
 def test_golden_seed_and_prompt_files_present() -> None:
     cfg = load_corpus_config()
     items = load_golden_items(cfg.golden_dir / "golden.jsonl")
-    assert len(items) == 10
+    assert len(items) == 11
     counts = Counter(item.category for item in items)
     assert counts == {
-        "factual": 2,
+        "factual": 3,
         "multi_doc": 1,
         "structured": 1,
         "unanswerable": 2,

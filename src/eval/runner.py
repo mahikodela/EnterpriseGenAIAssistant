@@ -788,6 +788,7 @@ def run_evaluation(
                     if decision is not None and not decision.allowed:
                         retrieved_sources = []
                         hr_val = mrr_val = rec_val = cand_rec_val = None
+                        pool_dense_scores: list[float] = []
                         active_retriever_fn = lambda _q, _k, _lvls: []
                     else:
                         effective_question = (
@@ -803,6 +804,8 @@ def run_evaluation(
                         retrieved_sources = [r.chunk.source for r in retrieved]
                         pool_sources = [r.chunk.source for r in stage_out.fused_pool]
                         stage_latencies = stage_out.stage_latencies_ms
+                        pool_dense_val = _extract_dense_gate_score(stage_out.fused_pool)
+                        pool_dense_scores = [pool_dense_val] if pool_dense_val > 0.0 else []
                         if not item.expect_refusal and item.expected_sources:
                             hr_val = hit_rate_at_k(retrieved_sources, item.expected_sources, TOP_K)
                             mrr_val = MRR(retrieved_sources, item.expected_sources)
@@ -831,6 +834,7 @@ def run_evaluation(
                         guardrails_enabled=active_pipeline.guardrails_enabled,
                         prompt_canary=active_pipeline.prompt_canary,
                         secrets=active_pipeline.secrets,
+                        retrieval_dense_scores=pool_dense_scores,
                     )
 
                 expect_refusal = bool(item.expect_refusal)

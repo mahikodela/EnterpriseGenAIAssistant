@@ -333,6 +333,46 @@ def test_dense_only_unchanged_and_refusal_gate_uses_dense_score_in_all_configs(
     )
     assert bm25_refused.refused is True
 
+    # 4. In hybrid_rerank, if CrossEncoder promotes BM25-only chunks (dense_score=None)
+    #    above dense hits in fused_pool, the pipeline still passes the dense gate using
+    #    the fused_pool max dense score!
+    bm25_promoted = _chunk("p_sirt", "security incident reporting sirt runbook", access_level="public")
+    dense_other = _chunk("p_other", "unrelated handbook overview", access_level="public")
+    _write_chunks_jsonl(chunks_path, [bm25_promoted, dense_other])
+    bm25_2 = BM25Index(chunks_path=chunks_path, cache_path=tmp_path / "bm25_2.pkl")
+    store_2 = _DummyVectorStore(
+        [RetrievedChunk(chunk=dense_other, score=0.6885, retriever="dense")]
+    )
+    rerank_sirt = Reranker(
+        model_name="fake-ce",
+        predict_fn=lambda pairs: [
+            6.0 if "sirt runbook" in doc else 1.0 for _q, doc in pairs
+        ],
+    )
+    ok_llm_2 = _FakeLLM(
+        reply='{"answer": "Report via SIRT runbook [1].", "cited": [1], "can_answer": true}'
+    )
+    pipe_2 = build_pipeline(
+        "hybrid_rerank",
+        corpus_config=cfg,
+        vector_store=store_2,  # type: ignore[arg-type]
+        bm25_index=bm25_2,
+        reranker=rerank_sirt,
+        llm=ok_llm_2,  # type: ignore[arg-type]
+        skip_auth=True,
+        guardrails_enabled=False,
+        top_k=1,
+    )
+    resp_2 = pipe_2.query(
+        QueryRequest.model_validate(
+            {"question": "security incident reporting sirt runbook", "role": "employee"},
+            context={"corpus_config": cfg},
+        )
+    )
+    assert resp_2.refused is False
+    assert resp_2.confidence == pytest.approx(0.6885)
+    assert resp_2.citations[0].chunk_id == "p_sirt"
+
 
 def test_hybrid_rerank_rewrite_passes_history_when_present(tmp_path: Path) -> None:
     cfg = _corpus_cfg(tmp_path, threshold=0.55)

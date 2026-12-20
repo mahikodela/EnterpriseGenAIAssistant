@@ -97,6 +97,7 @@ def test_api_health_roles_and_query(tmp_path: Path) -> None:
     assert health.status_code == 200
     assert health.json() == {
         "status": "ok",
+        "config": "dense_only",
         "corpus_name": "api_test",
         "indexed_chunks": 1,
     }
@@ -176,3 +177,138 @@ def test_build_pipeline_fallbacks_enabled_only_when_requested(
         enable_model_fallbacks=True,
     )
     assert api_pipe.llm.fallback_models == ("fb-m1", "fb-m2")  # type: ignore[attr-defined]
+
+
+def test_default_api_config_warmup_zero_llm_and_ui_timeout_usage(
+    tmp_path: Path, monkeypatch
+) -> None:
+    import ast
+    from src.api.main import DEFAULT_API_CONFIG, create_app
+    from src.retrieval.bm25 import BM25Index
+    from src.retrieval.rerank import Reranker
+
+    assert DEFAULT_API_CONFIG == "hybrid_rerank"
+
+    cfg = CorpusConfig(
+        corpus_name="warmup_test",
+        raw_paths=RawPathsConfig(unstructured=[], structured=[]),
+        folder_to_access_level={},
+        roles={"employee": ["public"]},
+        demo_users=[DemoUserConfig(username="e", password="p", role="employee")],
+        structured_sources=[],
+        refusal_score_threshold=0.5,
+        chunk_size=384,
+        chunk_overlap=48,
+    )
+    chunks_path = tmp_path / "chunks.jsonl"
+    pub = Chunk(
+        id="w1",
+        text="Onboarding > Buddies\n\nBuddies help new hires.",
+        source="onboarding/buddies.md",
+        section="Buddies",
+        doc_type="md",
+        access_level="public",
+        content_hash="h1",
+        metadata={"title": "Onboarding"},
+    )
+    chunks_path.write_text(pub.model_dump_json() + "\n", encoding="utf-8")
+
+    encode_calls: list[list[str]] = []
+
+    class _TrackingEmbedder:
+        def encode(
+            self,
+            sentences: list[str],
+            *,
+            normalize_embeddings: bool = True,
+            show_progress_bar: bool = False,
+        ) -> list[list[float]]:
+            encode_calls.append(list(sentences))
+            return [[1.0, 0.0] for _ in sentences]
+
+    class _ExplodingLLM:
+        model = "m"
+
+        def generate(self, *args: object, **kwargs: object) -> str:
+            raise AssertionError("Startup warm-up must NEVER call LLM!")
+
+    rerank_calls: list[int] = []
+    reranker = Reranker(
+        model_name="fake-ce",
+        predict_fn=lambda pairs: (rerank_calls.append(len(pairs)) or [1.0 for _ in pairs]),
+    )
+    store = VectorStore(
+        persist_dir=tmp_path / "chroma",
+        collection_name="warmup_chunks",
+        embedder=_TrackingEmbedder(),
+        query_instruction="",
+    )
+    store.upsert([pub])
+    encode_calls.clear()
+
+    pipe = build_pipeline(
+        DEFAULT_API_CONFIG,
+        corpus_config=cfg,
+        vector_store=store,
+        bm25_index=BM25Index(chunks_path=chunks_path, cache_path=tmp_path / "bm25.pkl"),
+        reranker=reranker,
+        llm=_ExplodingLLM(),
+        auth_db_path=tmp_path / "auth.db",
+        auth_secret="test-only-auth-secret-at-least-32-bytes-long",
+        traces_db_path=tmp_path / "traces.db",
+        prompt_canary="test_canary_warmup_1234",
+    )
+    app = create_app(pipe)
+    with TestClient(app) as client:
+        health = client.get("/health")
+        assert health.status_code == 200
+        assert health.json()["config"] == "hybrid_rerank"
+
+    # Both embedder warm-up encode(["warmup"]) and dummy retrieval ran with 0 LLM calls
+    assert any("warmup" in call for call in encode_calls)
+    assert len(rerank_calls) >= 1
+
+    # Verify default create_app config argument points to hybrid_rerank
+    monkeypatch.setenv("GEMINI_API_KEY", "test-key")
+    monkeypatch.setenv("GEN_MODEL", "test-gen")
+    monkeypatch.setenv("JUDGE_MODEL", "test-judge")
+    monkeypatch.setenv("EMBED_MODEL", "test-embed")
+    monkeypatch.setenv("RERANK_MODEL", "test-rerank")
+    monkeypatch.setenv("AUTH_SECRET", "test-only-auth-secret-at-least-32-bytes-long")
+    monkeypatch.setenv("PROMPT_CANARY", "test_canary_default_1234")
+    monkeypatch.setenv("AUTH_DB_PATH", str(tmp_path / "def_auth.db"))
+    monkeypatch.setenv("TRACES_DB_PATH", str(tmp_path / "def_traces.db"))
+    monkeypatch.setenv("CHROMA_DIR", str(tmp_path / "def_chroma"))
+    import src.config as cfg_mod
+    monkeypatch.setattr(cfg_mod, "DEFAULT_ENV_PATH", tmp_path / ".missing.env")
+    cfg_mod.clear_config_cache()
+    default_app = create_app()
+    assert default_app.state.get_pipeline().config_name == "hybrid_rerank"
+
+    # Grep-style AST check: every httpx.get/post/request call in ui/ passes timeout=API_TIMEOUT
+    ui_files = list(Path("ui").rglob("*.py"))
+    assert ui_files
+    httpx_calls = 0
+    for py_file in ui_files:
+        tree = ast.parse(py_file.read_text(encoding="utf-8"), filename=str(py_file))
+        for node in ast.walk(tree):
+            if (
+                isinstance(node, ast.Call)
+                and isinstance(node.func, ast.Attribute)
+                and isinstance(node.func.value, ast.Name)
+                and node.func.value.id == "httpx"
+                and node.func.attr in {"get", "post", "put", "delete", "request"}
+            ):
+                httpx_calls += 1
+                timeout_kw = next((kw for kw in node.keywords if kw.arg == "timeout"), None)
+                assert timeout_kw is not None, f"{py_file} missing timeout kwarg"
+                assert (
+                    isinstance(timeout_kw.value, ast.Name)
+                    and timeout_kw.value.id == "API_TIMEOUT"
+                ), f"{py_file} must pass timeout=API_TIMEOUT"
+    assert httpx_calls == 6
+
+    # Chat page timeout handler includes the exact user-friendly fallback message
+    chat_src = Path("ui/views/chat.py").read_text(encoding="utf-8")
+    assert "httpx.TimeoutException" in chat_src
+    assert "The model is slow right now." in chat_src
