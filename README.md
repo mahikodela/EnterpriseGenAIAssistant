@@ -46,9 +46,19 @@ pip install -r requirements.txt
 
 Copy `.env.example` to `.env` and populate values locally (never commit `.env`). Variable names used by `src/config.py`:
 
-- `GEMINI_API_KEY`
+- `LLM_PROVIDER` (`gemini` default, or `openai_compatible` for Groq/OpenAI-compatible-only mode)
+- `GEMINI_API_KEY` (required when `LLM_PROVIDER=gemini`; optional when `LLM_PROVIDER=openai_compatible`)
 - `GEN_MODEL`
-- `GEN_MODEL_FALLBACKS`
+- `GEN_FALLBACK_MODELS`
+- `GEN_THINKING_LEVEL`
+- `GEN_MAX_OUTPUT_TOKENS`
+- `LLM_MAX_RETRY_SECONDS`
+- `LLM_MODEL_COOLDOWN_SECONDS`
+- `BACKUP_LLM_ENABLED`
+- `BACKUP_LLM_BASE_URL`
+- `BACKUP_LLM_API_KEY`
+- `BACKUP_LLM_MODEL`
+- `BACKUP_LLM_REASONING_EFFORT` (optional; omitted when empty)
 - `JUDGE_MODEL`
 - `EMBED_MODEL`
 - `RERANK_MODEL`
@@ -59,6 +69,10 @@ Copy `.env.example` to `.env` and populate values locally (never commit `.env`).
 - `TRACES_DB_PATH`
 - `PROMPT_CANARY` (8+ characters; API refuses startup if missing or short)
 - `UI_ORIGIN`
+
+#### Groq-Only / OpenAI-Compatible Mode
+
+Set `LLM_PROVIDER=openai_compatible` together with `BACKUP_LLM_BASE_URL`, `BACKUP_LLM_API_KEY`, and `BACKUP_LLM_MODEL` (plus optional `BACKUP_LLM_REASONING_EFFORT`) to route both answer generation and LLM-as-judge calls exclusively through that endpoint without requiring `GEMINI_API_KEY`, `GEN_MODEL`, or `JUDGE_MODEL`. Disk caching remains keyed by the active model name.
 
 ### Build the Index and Run
 

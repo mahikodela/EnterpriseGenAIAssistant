@@ -487,13 +487,23 @@ def create_app(
         except Exception as exc:  # noqa: BLE001 — log warning rather than crashing if test store is empty
             logger.warning("Startup warm-up skipped (%s)", type(exc).__name__)
         llm_obj = active.llm
-        if llm_obj is not None and hasattr(llm_obj, "backup_enabled"):
+        if llm_obj is not None:
+            provider_mode = getattr(llm_obj, "provider", "gemini")
+            active_model = getattr(llm_obj, "model", None) or "none"
+            key_set = bool(getattr(llm_obj, "has_active_api_key", False))
             logger.info(
-                "Startup LLM backup status: enabled=%s, configured=%s, model=%s",
-                bool(getattr(llm_obj, "_backup_requested", False)),
-                bool(getattr(llm_obj, "backup_enabled", False)),
-                getattr(llm_obj, "backup_model", None) or "none",
+                "Startup LLM provider: mode=%s, model=%s, key_set=%s",
+                provider_mode,
+                active_model,
+                key_set,
             )
+            if hasattr(llm_obj, "backup_enabled"):
+                logger.info(
+                    "Startup LLM backup status: enabled=%s, configured=%s, model=%s",
+                    bool(getattr(llm_obj, "_backup_requested", False)),
+                    bool(getattr(llm_obj, "backup_enabled", False)),
+                    getattr(llm_obj, "backup_model", None) or "none",
+                )
         yield
 
     application = FastAPI(

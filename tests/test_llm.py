@@ -859,3 +859,265 @@ def test_judge_path_uses_fallback_chain_and_app_startup_logs_backup_status(
     assert "backup-key-must-never-log" not in caplog.text
     assert "secret" not in caplog.text
 
+
+def test_openai_compatible_mode_ignores_gemini_validates_startup_and_drops_hallucinated_citations(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import logging
+    import httpx
+    from fastapi.testclient import TestClient
+    import src.config as cfg_mod
+    import src.generation.llm as llm_mod
+    from src.api.main import build_pipeline, create_app
+    from src.config import clear_config_cache, load_env_config
+    from src.eval.judge import JudgeClient
+    from src.obs.tracing import TraceStore
+    from src.schemas import QueryRequest
+
+    reset_rate_limiter()
+    cfg, retrieved = _make_sample_corpus_and_chunks()
+    backup_key = "gsk_super_secret_groq_key_12345"
+    backup_url = "https://api.example.test/openai/secret-path/v1"
+    backup_model = "openai/gpt-oss-120b"
+
+    def _forbid_genai(*_args: object, **_kwargs: object) -> object:
+        raise AssertionError("google.genai.Client must never be constructed in openai_compatible mode")
+
+    monkeypatch.setattr(llm_mod.genai, "Client", _forbid_genai)
+    monkeypatch.setattr(cfg_mod, "DEFAULT_ENV_PATH", tmp_path / ".missing.env")
+
+    # 1) Invalid LLM_PROVIDER rejected
+    monkeypatch.setenv("LLM_PROVIDER", "invalid_provider")
+    monkeypatch.setenv("EMBED_MODEL", "embed-m")
+    monkeypatch.setenv("RERANK_MODEL", "rerank-m")
+    monkeypatch.setenv("AUTH_SECRET", "test-only-auth-secret-at-least-32-bytes-long")
+    monkeypatch.setenv("PROMPT_CANARY", "test_canary_groq_1234")
+    clear_config_cache()
+    with pytest.raises(ValueError, match="LLM_PROVIDER"):
+        load_env_config(tmp_path / ".missing.env")
+
+    # 2) Missing BACKUP_LLM_* fails at startup with missing var names and NO secret values
+    monkeypatch.setenv("LLM_PROVIDER", "openai_compatible")
+    monkeypatch.setenv("GEMINI_API_KEY", "")
+    monkeypatch.setenv("GEN_MODEL", "")
+    monkeypatch.setenv("GEN_FALLBACK_MODELS", "")
+    monkeypatch.setenv("JUDGE_MODEL", "")
+    monkeypatch.setenv("BACKUP_LLM_ENABLED", "false")
+    monkeypatch.setenv("BACKUP_LLM_BASE_URL", "https://api.example.test/v1")
+    monkeypatch.setenv("BACKUP_LLM_API_KEY", backup_key)
+    monkeypatch.setenv("BACKUP_LLM_MODEL", "")
+    clear_config_cache()
+    with pytest.raises(ValueError) as exc_info:
+        with TestClient(create_app()):
+            pass
+    msg = str(exc_info.value)
+    assert "BACKUP_LLM_MODEL" in msg
+    assert backup_key not in msg
+
+    # 3) Empty GEMINI_API_KEY / GEN_MODEL / JUDGE_MODEL succeeds when BACKUP_LLM_* are all set
+    monkeypatch.setenv("BACKUP_LLM_BASE_URL", backup_url)
+    monkeypatch.setenv("BACKUP_LLM_API_KEY", backup_key)
+    monkeypatch.setenv("BACKUP_LLM_MODEL", backup_model)
+    monkeypatch.setenv("BACKUP_LLM_REASONING_EFFORT", "")
+    monkeypatch.setenv("AUTH_DB_PATH", str(tmp_path / "auth.db"))
+    traces_db = tmp_path / "traces.db"
+    monkeypatch.setenv("TRACES_DB_PATH", str(traces_db))
+    clear_config_cache()
+
+    post_calls: list[dict[str, object]] = []
+
+    def fake_post(
+        url: str, *, headers: dict[str, str], json: dict[str, object], timeout: object
+    ) -> httpx.Response:
+        post_calls.append({"url": url, "headers": headers, "json": json, "timeout": timeout})
+        req = httpx.Request("POST", url)
+        return httpx.Response(
+            200,
+            json={
+                "choices": [
+                    {
+                        "message": {
+                            "content": '{"answer": "Leave is 20 days [1][42].", "cited": [1, 42], "can_answer": true}'
+                        }
+                    }
+                ],
+                "usage": {"prompt_tokens": 30, "completion_tokens": 12, "total_tokens": 42},
+            },
+            request=req,
+        )
+
+    monkeypatch.setattr(httpx, "post", fake_post)
+    cache_dir = tmp_path / "groq_cache"
+    llm = LLMClient(cache_dir=cache_dir)
+    assert llm.provider == "openai_compatible"
+    assert llm.model == backup_model
+    assert llm.has_active_api_key is True
+
+    pipe = build_pipeline(
+        "dense_only",
+        corpus_config=cfg,  # type: ignore[arg-type]
+        vector_store=SimpleNamespace(count=lambda: 0, embed_model="fake-embed"),  # type: ignore[arg-type]
+        llm=llm,
+        auth_db_path=tmp_path / "auth.db",
+        traces_db_path=traces_db,
+        prompt_canary="test_canary_groq_1234",
+    )
+    pipe.retriever = lambda _q, _k, _lvls: retrieved  # type: ignore[assignment]
+
+    with caplog.at_level(logging.INFO):
+        with TestClient(create_app(pipeline=pipe)):
+            pass
+        req = QueryRequest.model_validate(
+            {"question": "How much annual leave?", "role": "employee"},
+            context={"corpus_config": cfg},
+        )
+        resp = pipe.query(req)
+
+    assert resp.refused is False
+    assert resp.model_used == backup_model
+    assert [c.index for c in resp.citations] == [1]
+    assert "[42]" not in resp.answer
+    assert len(post_calls) == 1
+    assert post_calls[0]["url"] == f"{backup_url}/chat/completions"
+    assert "reasoning_effort" not in post_calls[0]["json"]  # type: ignore[operator]
+    assert "Startup LLM provider: mode=openai_compatible, model=openai/gpt-oss-120b, key_set=True" in caplog.text
+    assert backup_model in caplog.text
+    assert backup_key not in caplog.text
+    assert "secret-path" not in caplog.text
+
+    # Trace records model_used without any secrets
+    row = TraceStore(traces_db).get_trace_row(resp.trace_id)
+    assert row is not None
+    assert row["model_used"] == backup_model
+    assert backup_key not in repr(row)
+
+    # Cache hit returns with ZERO outbound HTTP calls
+    calls_before_cache = llm.uncached_calls
+    cached_resp = pipe.query(req)
+    assert cached_resp.refused is False
+    assert cached_resp.model_used == backup_model
+    assert llm.uncached_calls == calls_before_cache
+    assert len(post_calls) == 1
+
+    # Judge path uses the exact same single provider and sends reasoning_effort when configured
+    monkeypatch.setenv("BACKUP_LLM_REASONING_EFFORT", "low")
+    clear_config_cache()
+    judge_calls: list[dict[str, object]] = []
+
+    def fake_judge_post(
+        url: str, *, headers: dict[str, str], json: dict[str, object], timeout: object
+    ) -> httpx.Response:
+        judge_calls.append({"url": url, "json": json})
+        req_obj = httpx.Request("POST", url)
+        return httpx.Response(
+            200,
+            json={
+                "choices": [
+                    {
+                        "message": {
+                            "content": '{"faithfulness": {"score": 1.0, "reason": "Supported"}, "relevancy": {"score": 1.0, "reason": "Relevant"}}'
+                        }
+                    }
+                ]
+            },
+            request=req_obj,
+        )
+
+    monkeypatch.setattr(httpx, "post", fake_judge_post)
+    judge = JudgeClient(delay_seconds=0.0)
+    assert judge.judge_model == backup_model
+    f_score, r_score = judge.judge_answer("Q?", "Ans [1].", ["Context"])
+    assert f_score.score == 1.0 and r_score.score == 1.0
+    assert len(judge_calls) == 1
+    assert judge_calls[0]["json"]["model"] == backup_model  # type: ignore[index]
+    assert judge_calls[0]["json"]["reasoning_effort"] == "low"  # type: ignore[index]
+
+
+def test_openai_compatible_retries_budget_and_response_format_rejection(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import logging
+    import httpx
+    from src.generation.answer import answer_question
+    from src.schemas import QueryRequest
+
+    reset_rate_limiter()
+    cfg, retrieved = _make_sample_corpus_and_chunks()
+    req = QueryRequest.model_validate(
+        {"question": "How much annual leave?", "role": "employee"},
+        context={"corpus_config": cfg},
+    )
+
+    # 1) 429 retries within LLM_MAX_RETRY_SECONDS budget, then returns llm_unavailable
+    clock = [0.0]
+
+    def fake_mono() -> float:
+        clock[0] += 0.2
+        return clock[0]
+
+    def fake_sleep(secs: float) -> None:
+        clock[0] += secs
+
+    retry_attempts: list[int] = []
+
+    def always_429(url: str, **_: object) -> httpx.Response:
+        retry_attempts.append(1)
+        http_req = httpx.Request("POST", url)
+        return httpx.Response(429, text="rate limited", request=http_req)
+
+    monkeypatch.setattr(httpx, "post", always_429)
+    retry_llm = LLMClient(
+        provider="openai_compatible",
+        backup_base_url="https://api.example.test/v1",
+        backup_api_key="gsk_retry_secret",
+        backup_model="groq-model",
+        cache_dir=tmp_path / "retry_cache",
+        max_retries=4,
+        base_backoff=1.0,
+        max_retry_seconds=2.5,
+        sleep_fn=fake_sleep,
+        monotonic_fn=fake_mono,
+    )
+    resp_429 = answer_question(
+        req,
+        corpus_config=cfg,  # type: ignore[arg-type]
+        retriever=lambda _q, _k, _lvls: retrieved,  # type: ignore[assignment]
+        llm=retry_llm,
+    )
+    assert resp_429.refused is True
+    assert resp_429.refusal_reason == "llm_unavailable"
+    assert len(retry_attempts) == 2
+    assert clock[0] <= 3.0
+
+    # 2) response_format rejection logs status code only and takes invalid_llm_json path (not cached)
+    def reject_rf(url: str, **_: object) -> httpx.Response:
+        http_req = httpx.Request("POST", url)
+        return httpx.Response(
+            400,
+            json={"error": {"message": "Unsupported parameter: response_format json_object"}},
+            request=http_req,
+        )
+
+    monkeypatch.setattr(httpx, "post", reject_rf)
+    rf_llm = LLMClient(
+        provider="openai_compatible",
+        backup_base_url="https://api.example.test/v1",
+        backup_api_key="gsk_rf_secret",
+        backup_model="groq-model",
+        cache_dir=tmp_path / "rf_cache",
+    )
+    with caplog.at_level(logging.WARNING):
+        resp_rf = answer_question(
+            req,
+            corpus_config=cfg,  # type: ignore[arg-type]
+            retriever=lambda _q, _k, _lvls: retrieved,  # type: ignore[assignment]
+            llm=rf_llm,
+        )
+    assert resp_rf.refused is True
+    assert resp_rf.refusal_reason == "invalid_llm_json"
+    assert "status=400" in caplog.text
+    assert "Unsupported parameter" not in caplog.text
+    assert "gsk_rf_secret" not in caplog.text
+    assert list((tmp_path / "rf_cache").glob("*.json")) == []
+
+

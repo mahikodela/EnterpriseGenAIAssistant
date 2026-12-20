@@ -83,7 +83,12 @@ class JudgeClient:
                 enable_backup_provider=True,
             )
         self._llm = llm
-        self._judge_model = judge_model or env_cfg.JUDGE_MODEL  # type: ignore[union-attr]
+        if judge_model is not None:
+            self._judge_model = judge_model
+        elif env_cfg is not None and env_cfg.LLM_PROVIDER == "openai_compatible":
+            self._judge_model = env_cfg.BACKUP_LLM_MODEL
+        else:
+            self._judge_model = env_cfg.JUDGE_MODEL  # type: ignore[union-attr]
         self._delay_seconds = max(0.0, delay_seconds)
         self._sleep = sleep_fn
         self._prompts_dir = prompts_dir

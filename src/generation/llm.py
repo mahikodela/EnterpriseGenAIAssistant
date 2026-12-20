@@ -235,6 +235,7 @@ class LLMClient:
     def __init__(
         self,
         *,
+        provider: str | None = None,
         api_key: str | None = None,
         model: str | None = None,
         fallback_models: Sequence[str] = (),
@@ -243,6 +244,7 @@ class LLMClient:
         backup_base_url: str | None = None,
         backup_api_key: str | None = None,
         backup_model: str | None = None,
+        reasoning_effort: str | None = None,
         cooldown_seconds: float | None = None,
         cache_dir: Path | str | None = None,
         rpm_limit: int = DEFAULT_RPM_LIMIT,
@@ -257,30 +259,61 @@ class LLMClient:
         sleep_fn: Callable[[float], None] = time.sleep,
         monotonic_fn: Callable[[], float] = time.monotonic,
     ) -> None:
+        resolved_provider_hint = provider.strip().lower() if provider is not None else None
+        if resolved_provider_hint is None and client is not None:
+            resolved_provider_hint = "gemini"
+
         env_cfg = None
         need_env = (
-            api_key is None
-            or model is None
+            resolved_provider_hint is None
             or max_retry_seconds is None
-            or max_output_tokens is None
-            or thinking_level is None
             or cooldown_seconds is None
-            or (enable_backup_provider and backup_enabled is None)
+            or max_output_tokens is None
+            or (
+                resolved_provider_hint == "openai_compatible"
+                and (
+                    backup_base_url is None
+                    or backup_api_key is None
+                    or backup_model is None
+                    or reasoning_effort is None
+                )
+            )
+            or (
+                resolved_provider_hint != "openai_compatible"
+                and (
+                    api_key is None
+                    or model is None
+                    or thinking_level is None
+                    or (enable_backup_provider and backup_enabled is None)
+                )
+            )
         )
         if need_env:
             try:
                 env_cfg = get_env_config()
             except ValueError:
-                if api_key is None or model is None:
+                if (
+                    resolved_provider_hint == "openai_compatible"
+                    and (backup_base_url is None or backup_api_key is None or backup_model is None)
+                ):
+                    raise
+                if (
+                    resolved_provider_hint != "openai_compatible"
+                    and (api_key is None or model is None)
+                ):
                     raise
 
-        self._api_key = api_key if api_key is not None else env_cfg.GEMINI_API_KEY  # type: ignore[union-attr]
-        self._model = model if model is not None else env_cfg.GEN_MODEL  # type: ignore[union-attr]
-        self._fallback_models = tuple(
-            dict.fromkeys(
-                m.strip() for m in fallback_models if m.strip() and m.strip() != self._model
-            )
+        resolved_provider = (
+            resolved_provider_hint
+            if resolved_provider_hint is not None
+            else (env_cfg.LLM_PROVIDER if env_cfg is not None else "gemini")
         )
+        if resolved_provider not in {"gemini", "openai_compatible"}:
+            raise ValueError(
+                f"Invalid LLM_PROVIDER {resolved_provider!r}. Expected 'gemini' or 'openai_compatible'."
+            )
+        self._provider: str = resolved_provider
+
         self._cache_dir = Path(cache_dir) if cache_dir is not None else DEFAULT_CACHE_DIR
         self._rpm_limit = rpm_limit
         self._max_retries = max_retries
@@ -313,30 +346,7 @@ class LLMClient:
                 else DEFAULT_MAX_OUTPUT_TOKENS
             )
         )
-        raw_thinking = (
-            thinking_level
-            if thinking_level is not None
-            else (
-                env_cfg.GEN_THINKING_LEVEL
-                if env_cfg is not None
-                else DEFAULT_THINKING_LEVEL
-            )
-        )
-        cleaned_thinking = str(raw_thinking).strip().lower()
-        self._thinking_level: str | None = (
-            None if cleaned_thinking in {"", "none", "off"} else cleaned_thinking
-        )
 
-        # Optional OpenAI-compatible backup provider resolution (never log keys or full URLs).
-        requested_backup = (
-            bool(backup_enabled)
-            if backup_enabled is not None
-            else (
-                False
-                if client is not None
-                else (bool(env_cfg.BACKUP_LLM_ENABLED) if env_cfg is not None else False)
-            )
-        )
         raw_base_url = (
             backup_base_url
             if backup_base_url is not None
@@ -352,27 +362,87 @@ class LLMClient:
             if backup_model is not None
             else (env_cfg.BACKUP_LLM_MODEL if env_cfg is not None else "")
         )
+        raw_reasoning_effort = (
+            reasoning_effort
+            if reasoning_effort is not None
+            else (env_cfg.BACKUP_LLM_REASONING_EFFORT if env_cfg is not None else "")
+        )
 
-        self._backup_requested = bool(enable_backup_provider and requested_backup)
         self._backup_base_url = str(raw_base_url).strip().rstrip("/")
         self._backup_api_key = str(raw_backup_key).strip()
         self._backup_model = str(raw_backup_model).strip()
-        self._backup_enabled = False
-        if self._backup_requested:
-            missing: list[str] = []
+        self._reasoning_effort = str(raw_reasoning_effort).strip()
+
+        if self._provider == "openai_compatible":
+            missing_single: list[str] = []
             if not self._backup_base_url:
-                missing.append("BACKUP_LLM_BASE_URL")
+                missing_single.append("BACKUP_LLM_BASE_URL")
             if not self._backup_api_key:
-                missing.append("BACKUP_LLM_API_KEY")
+                missing_single.append("BACKUP_LLM_API_KEY")
             if not self._backup_model:
-                missing.append("BACKUP_LLM_MODEL")
-            if missing:
-                logger.warning(
-                    "BACKUP_LLM_ENABLED is true but %s is empty; treating backup LLM provider as disabled.",
-                    ", ".join(missing),
+                missing_single.append("BACKUP_LLM_MODEL")
+            if missing_single:
+                raise ValueError(
+                    "LLM_PROVIDER=openai_compatible requires non-empty setting(s): "
+                    + ", ".join(missing_single)
                 )
-            else:
-                self._backup_enabled = True
+            self._api_key = ""
+            self._model = self._backup_model
+            self._fallback_models = ()
+            self._thinking_level = None
+            self._backup_requested = True
+            self._backup_enabled = True
+        else:
+            self._api_key = (
+                api_key if api_key is not None else env_cfg.GEMINI_API_KEY  # type: ignore[union-attr]
+            )
+            self._model = model if model is not None else env_cfg.GEN_MODEL  # type: ignore[union-attr]
+            self._fallback_models = tuple(
+                dict.fromkeys(
+                    m.strip() for m in fallback_models if m.strip() and m.strip() != self._model
+                )
+            )
+            raw_thinking = (
+                thinking_level
+                if thinking_level is not None
+                else (
+                    env_cfg.GEN_THINKING_LEVEL
+                    if env_cfg is not None
+                    else DEFAULT_THINKING_LEVEL
+                )
+            )
+            cleaned_thinking = str(raw_thinking).strip().lower()
+            self._thinking_level = (
+                None if cleaned_thinking in {"", "none", "off"} else cleaned_thinking
+            )
+
+            # Optional OpenAI-compatible backup provider resolution (never log keys or full URLs).
+            requested_backup = (
+                bool(backup_enabled)
+                if backup_enabled is not None
+                else (
+                    False
+                    if client is not None
+                    else (bool(env_cfg.BACKUP_LLM_ENABLED) if env_cfg is not None else False)
+                )
+            )
+            self._backup_requested = bool(enable_backup_provider and requested_backup)
+            self._backup_enabled = False
+            if self._backup_requested:
+                missing_opt: list[str] = []
+                if not self._backup_base_url:
+                    missing_opt.append("BACKUP_LLM_BASE_URL")
+                if not self._backup_api_key:
+                    missing_opt.append("BACKUP_LLM_API_KEY")
+                if not self._backup_model:
+                    missing_opt.append("BACKUP_LLM_MODEL")
+                if missing_opt:
+                    logger.warning(
+                        "BACKUP_LLM_ENABLED is true but %s is empty; treating backup LLM provider as disabled.",
+                        ", ".join(missing_opt),
+                    )
+                else:
+                    self._backup_enabled = True
 
         self._client = client
         self._http_post = http_post_fn
@@ -381,6 +451,18 @@ class LLMClient:
         self._counter_lock = threading.Lock()
         self._uncached_calls: int = 0
         self.last_call_metrics: dict[str, Any] = {}
+
+    @property
+    def provider(self) -> str:
+        """Configured LLM provider mode ('gemini' or 'openai_compatible')."""
+        return self._provider
+
+    @property
+    def has_active_api_key(self) -> bool:
+        """Return True if the active provider mode has a non-empty API key configured."""
+        return bool(
+            self._backup_api_key if self._provider == "openai_compatible" else self._api_key
+        )
 
     @property
     def model(self) -> str:
@@ -409,6 +491,8 @@ class LLMClient:
             return self._uncached_calls
 
     def _get_client(self) -> Any:
+        if self._provider == "openai_compatible":
+            raise RuntimeError("Gemini client is disabled when LLM_PROVIDER=openai_compatible")
         if self._client is None:
             self._client = genai.Client(api_key=self._api_key)
         return self._client
@@ -421,12 +505,12 @@ class LLMClient:
 
     def is_cached(self, prompt: str, *, model: str | None = None) -> bool:
         """Return True if an exact (model, prompt) response is cached on disk."""
-        target_model = model or self._model
+        target_model = self._model if self._provider == "openai_compatible" else (model or self._model)
         return self._read_cache(self.cache_key(target_model, prompt)) is not None
 
     def read_cached(self, prompt: str, *, model: str | None = None) -> str | None:
         """Read cached text for (model, prompt) without making any API call."""
-        target_model = model or self._model
+        target_model = self._model if self._provider == "openai_compatible" else (model or self._model)
         return self._read_cache(self.cache_key(target_model, prompt))
 
     def _read_cache(self, key: str) -> str | None:
@@ -595,6 +679,8 @@ class LLMClient:
         }
         if self._max_output_tokens > 0:
             payload["max_tokens"] = self._max_output_tokens
+        if self._reasoning_effort:
+            payload["reasoning_effort"] = self._reasoning_effort
         if response_mime_type == "application/json":
             payload["response_format"] = {"type": "json_object"}
 
@@ -617,6 +703,21 @@ class LLMClient:
             raise TimeoutError("Backup LLM request timed out") from None
         except httpx.HTTPStatusError as exc:
             code = exc.response.status_code
+            body_lower = ""
+            try:
+                body_lower = exc.response.text.lower()
+            except Exception:  # noqa: BLE001
+                body_lower = ""
+            if (
+                response_mime_type == "application/json"
+                and code in {400, 422}
+                and ("response_format" in body_lower or "json_object" in body_lower)
+            ):
+                logger.warning(
+                    "OpenAI-compatible LLM rejected JSON response_format parameter (status=%d)",
+                    code,
+                )
+                return "invalid_llm_json", None
             raise BackupLLMError(code, f"Backup LLM HTTP error (status={code})") from None
         except httpx.HTTPError as exc:
             raise BackupLLMError(
@@ -644,6 +745,8 @@ class LLMClient:
         return text
 
     def _build_candidates(self, primary_model: str) -> list[tuple[str, str]]:
+        if self._provider == "openai_compatible":
+            return [("backup", self._backup_model)]
         candidates: list[tuple[str, str]] = [("primary", primary_model)]
         seen_primary = {primary_model}
         for fb in self._fallback_models:
@@ -690,7 +793,7 @@ class LLMClient:
                     return cached, candidate, True, None
 
             cd_key = self._cooldown_key(provider, candidate)
-            if self._is_in_cooldown(cd_key):
+            if self._provider == "gemini" and self._is_in_cooldown(cd_key):
                 logger.info("Skipping LLM model=%s during active cooldown", candidate)
                 continue
 
@@ -769,7 +872,8 @@ class LLMClient:
                     total_elapsed = max(0.0, failure_now - chain_start)
 
                     if is_daily_quota_error(exc):
-                        self._mark_exhausted(cd_key)
+                        if self._provider == "gemini":
+                            self._mark_exhausted(cd_key)
                         if has_next:
                             logger.warning(
                                 "Daily quota reached on model=%s; skipping retries and trying next fallback",
@@ -820,7 +924,8 @@ class LLMClient:
                         continue
 
                     # Retries exhausted or sleep would exceed remaining budget on this model
-                    self._mark_exhausted(cd_key)
+                    if self._provider == "gemini":
+                        self._mark_exhausted(cd_key)
                     if has_next and remaining_budget > 0.0:
                         logger.warning(
                             "LLM model=%s unavailable (%s); falling through to next model",

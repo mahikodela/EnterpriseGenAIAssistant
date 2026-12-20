@@ -23,8 +23,9 @@ class EnvConfig(BaseModel):
 
     model_config = ConfigDict(extra="ignore")
 
-    GEMINI_API_KEY: str = Field(min_length=1)
-    GEN_MODEL: str = Field(min_length=1)
+    LLM_PROVIDER: Literal["gemini", "openai_compatible"] = "gemini"
+    GEMINI_API_KEY: str = ""
+    GEN_MODEL: str = ""
     GEN_FALLBACK_MODELS: str = ""
     GEN_MODEL_FALLBACKS: str = ""
     GEN_THINKING_LEVEL: str = "low"
@@ -35,7 +36,8 @@ class EnvConfig(BaseModel):
     BACKUP_LLM_BASE_URL: str = ""
     BACKUP_LLM_API_KEY: str = ""
     BACKUP_LLM_MODEL: str = ""
-    JUDGE_MODEL: str = Field(min_length=1)
+    BACKUP_LLM_REASONING_EFFORT: str = ""
+    JUDGE_MODEL: str = ""
     EMBED_MODEL: str = Field(min_length=1)
     RERANK_MODEL: str = Field(min_length=1)
     EMBED_QUERY_INSTRUCTION: str = ""
@@ -108,6 +110,19 @@ class EnvConfig(BaseModel):
             return 600.0
         return value
 
+    @field_validator("LLM_PROVIDER", mode="before")
+    @classmethod
+    def validate_llm_provider(cls, value: Any) -> str:
+        """Normalize LLM_PROVIDER, defaulting blank to 'gemini'."""
+        if value is None or (isinstance(value, str) and not value.strip()):
+            return "gemini"
+        cleaned = str(value).strip().lower()
+        if cleaned not in {"gemini", "openai_compatible"}:
+            raise ValueError(
+                f"Invalid LLM_PROVIDER {value!r}. Expected 'gemini' or 'openai_compatible'."
+            )
+        return cleaned
+
     @field_validator("BACKUP_LLM_ENABLED", mode="before")
     @classmethod
     def default_backup_llm_enabled_if_blank(cls, value: Any) -> Any:
@@ -132,6 +147,7 @@ class EnvConfig(BaseModel):
         "BACKUP_LLM_BASE_URL",
         "BACKUP_LLM_API_KEY",
         "BACKUP_LLM_MODEL",
+        "BACKUP_LLM_REASONING_EFFORT",
         "JUDGE_MODEL",
         "EMBED_MODEL",
         "RERANK_MODEL",
@@ -149,6 +165,38 @@ class EnvConfig(BaseModel):
         if isinstance(value, str):
             return value.strip()
         return value
+
+    @model_validator(mode="after")
+    def validate_provider_requirements(self) -> EnvConfig:
+        """Enforce provider-specific required env settings without exposing values."""
+        if self.LLM_PROVIDER == "openai_compatible":
+            missing: list[str] = []
+            if not self.BACKUP_LLM_BASE_URL.strip():
+                missing.append("BACKUP_LLM_BASE_URL")
+            if not self.BACKUP_LLM_API_KEY.strip():
+                missing.append("BACKUP_LLM_API_KEY")
+            if not self.BACKUP_LLM_MODEL.strip():
+                missing.append("BACKUP_LLM_MODEL")
+            if missing:
+                raise ValueError(
+                    "LLM_PROVIDER=openai_compatible requires non-empty setting(s): "
+                    + ", ".join(missing)
+                )
+            return self
+
+        missing_gemini: list[str] = []
+        if not self.GEMINI_API_KEY.strip():
+            missing_gemini.append("GEMINI_API_KEY")
+        if not self.GEN_MODEL.strip():
+            missing_gemini.append("GEN_MODEL")
+        if not self.JUDGE_MODEL.strip():
+            missing_gemini.append("JUDGE_MODEL")
+        if missing_gemini:
+            raise ValueError(
+                "LLM_PROVIDER=gemini requires non-empty setting(s): "
+                + ", ".join(missing_gemini)
+            )
+        return self
 
     @property
     def chroma_path(self) -> Path:
@@ -171,10 +219,12 @@ class EnvConfig(BaseModel):
     @property
     def gen_model_fallbacks(self) -> list[str]:
         """Optional ordered fallback generation models from GEN_FALLBACK_MODELS (or GEN_MODEL_FALLBACKS)."""
+        if self.LLM_PROVIDER == "openai_compatible":
+            return []
         raw_combined = ",".join(
             part for part in (self.GEN_FALLBACK_MODELS, self.GEN_MODEL_FALLBACKS) if part.strip()
         )
-        seen: set[str] = {self.GEN_MODEL}
+        seen: set[str] = {self.GEN_MODEL} if self.GEN_MODEL else set()
         fallbacks: list[str] = []
         for raw_item in raw_combined.split(","):
             candidate = raw_item.strip()
