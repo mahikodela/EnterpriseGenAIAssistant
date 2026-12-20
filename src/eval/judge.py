@@ -74,12 +74,16 @@ class JudgeClient:
         sleep_fn: Callable[[float], None] = time.sleep,
         prompts_dir: Path = PROMPTS_DIR,
     ) -> None:
+        env_cfg = get_env_config() if (llm is None or judge_model is None) else None
         if llm is None:
             from src.generation.llm import LLMClient
 
-            llm = LLMClient()
+            llm = LLMClient(
+                fallback_models=env_cfg.gen_model_fallbacks,  # type: ignore[union-attr]
+                enable_backup_provider=True,
+            )
         self._llm = llm
-        self._judge_model = judge_model or get_env_config().JUDGE_MODEL
+        self._judge_model = judge_model or env_cfg.JUDGE_MODEL  # type: ignore[union-attr]
         self._delay_seconds = max(0.0, delay_seconds)
         self._sleep = sleep_fn
         self._prompts_dir = prompts_dir

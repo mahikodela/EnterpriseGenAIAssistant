@@ -25,10 +25,16 @@ class EnvConfig(BaseModel):
 
     GEMINI_API_KEY: str = Field(min_length=1)
     GEN_MODEL: str = Field(min_length=1)
+    GEN_FALLBACK_MODELS: str = ""
     GEN_MODEL_FALLBACKS: str = ""
     GEN_THINKING_LEVEL: str = "low"
     GEN_MAX_OUTPUT_TOKENS: int = Field(default=2048, gt=0)
     LLM_MAX_RETRY_SECONDS: float = Field(default=45.0, gt=0)
+    LLM_MODEL_COOLDOWN_SECONDS: float = Field(default=600.0, ge=0.0)
+    BACKUP_LLM_ENABLED: bool = False
+    BACKUP_LLM_BASE_URL: str = ""
+    BACKUP_LLM_API_KEY: str = ""
+    BACKUP_LLM_MODEL: str = ""
     JUDGE_MODEL: str = Field(min_length=1)
     EMBED_MODEL: str = Field(min_length=1)
     RERANK_MODEL: str = Field(min_length=1)
@@ -94,6 +100,22 @@ class EnvConfig(BaseModel):
             return 45.0
         return value
 
+    @field_validator("LLM_MODEL_COOLDOWN_SECONDS", mode="before")
+    @classmethod
+    def default_model_cooldown_seconds_if_blank(cls, value: Any) -> Any:
+        """Fallback to 600.0 if LLM_MODEL_COOLDOWN_SECONDS is unset or blank."""
+        if value is None or (isinstance(value, str) and not value.strip()):
+            return 600.0
+        return value
+
+    @field_validator("BACKUP_LLM_ENABLED", mode="before")
+    @classmethod
+    def default_backup_llm_enabled_if_blank(cls, value: Any) -> Any:
+        """Fallback to False if BACKUP_LLM_ENABLED is unset or blank."""
+        if value is None or (isinstance(value, str) and not value.strip()):
+            return False
+        return value
+
     @field_validator("UI_ORIGIN", mode="before")
     @classmethod
     def default_ui_origin_if_blank(cls, value: Any) -> Any:
@@ -105,6 +127,11 @@ class EnvConfig(BaseModel):
     @field_validator(
         "GEMINI_API_KEY",
         "GEN_MODEL",
+        "GEN_FALLBACK_MODELS",
+        "GEN_MODEL_FALLBACKS",
+        "BACKUP_LLM_BASE_URL",
+        "BACKUP_LLM_API_KEY",
+        "BACKUP_LLM_MODEL",
         "JUDGE_MODEL",
         "EMBED_MODEL",
         "RERANK_MODEL",
@@ -143,15 +170,31 @@ class EnvConfig(BaseModel):
 
     @property
     def gen_model_fallbacks(self) -> list[str]:
-        """Optional ordered fallback generation models parsed from GEN_MODEL_FALLBACKS."""
+        """Optional ordered fallback generation models from GEN_FALLBACK_MODELS (or GEN_MODEL_FALLBACKS)."""
+        raw_combined = ",".join(
+            part for part in (self.GEN_FALLBACK_MODELS, self.GEN_MODEL_FALLBACKS) if part.strip()
+        )
         seen: set[str] = {self.GEN_MODEL}
         fallbacks: list[str] = []
-        for raw_item in self.GEN_MODEL_FALLBACKS.split(","):
+        for raw_item in raw_combined.split(","):
             candidate = raw_item.strip()
             if candidate and candidate not in seen:
                 seen.add(candidate)
                 fallbacks.append(candidate)
         return fallbacks
+
+    def backup_llm_status(self) -> tuple[bool, bool, list[str]]:
+        """Return (enabled, configured_valid, missing_fields) for the optional backup LLM."""
+        if not self.BACKUP_LLM_ENABLED:
+            return (False, False, [])
+        missing: list[str] = []
+        if not self.BACKUP_LLM_BASE_URL.strip():
+            missing.append("BACKUP_LLM_BASE_URL")
+        if not self.BACKUP_LLM_API_KEY.strip():
+            missing.append("BACKUP_LLM_API_KEY")
+        if not self.BACKUP_LLM_MODEL.strip():
+            missing.append("BACKUP_LLM_MODEL")
+        return (True, len(missing) == 0, missing)
 
 
 class RawPathsConfig(BaseModel):

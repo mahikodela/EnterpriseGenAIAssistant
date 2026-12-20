@@ -106,6 +106,7 @@ class TraceStore:
                 for row in conn.execute("PRAGMA table_info(traces)").fetchall()
             }
             for col_name, col_type in (
+                ("model_used", "TEXT"),
                 ("thinking_tokens", "INTEGER"),
                 ("attempts", "INTEGER"),
                 ("backoff_seconds", "REAL"),

@@ -284,7 +284,10 @@ def build_pipeline(
         llm_client = llm
     elif need_llm:
         fallbacks = env_cfg.gen_model_fallbacks if enable_model_fallbacks else ()
-        llm_client = LLMClient(fallback_models=fallbacks)
+        llm_client = LLMClient(
+            fallback_models=fallbacks,
+            enable_backup_provider=enable_model_fallbacks,
+        )
     else:
         llm_client = None
 
@@ -410,7 +413,13 @@ def build_pipeline(
     if resolved_auth_context is not None:
         collected_secrets.append(resolved_auth_context.auth_secret)
     if env_cfg is not None:
-        collected_secrets.extend([env_cfg.AUTH_SECRET, env_cfg.GEMINI_API_KEY])
+        collected_secrets.extend(
+            [
+                env_cfg.AUTH_SECRET,
+                env_cfg.GEMINI_API_KEY,
+                env_cfg.BACKUP_LLM_API_KEY,
+            ]
+        )
     unique_secrets = tuple(dict.fromkeys(s for s in collected_secrets if s and s.strip()))
 
     resolved_traces_db = (
@@ -477,6 +486,14 @@ def create_app(
             active.warm_up()
         except Exception as exc:  # noqa: BLE001 — log warning rather than crashing if test store is empty
             logger.warning("Startup warm-up skipped (%s)", type(exc).__name__)
+        llm_obj = active.llm
+        if llm_obj is not None and hasattr(llm_obj, "backup_enabled"):
+            logger.info(
+                "Startup LLM backup status: enabled=%s, configured=%s, model=%s",
+                bool(getattr(llm_obj, "_backup_requested", False)),
+                bool(getattr(llm_obj, "backup_enabled", False)),
+                getattr(llm_obj, "backup_model", None) or "none",
+            )
         yield
 
     application = FastAPI(

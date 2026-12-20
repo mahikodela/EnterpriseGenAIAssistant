@@ -1,4 +1,4 @@
-"""Single Gemini LLM gateway with disk caching, exponential backoff, RPM throttle, and optional fallbacks."""
+"""Single LLM gateway with disk caching, exponential backoff, RPM throttle, cooldowns, and fallback chain."""
 
 from __future__ import annotations
 
@@ -14,6 +14,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable, Sequence
 
+import httpx
 from google import genai
 from google.genai import types
 
@@ -27,30 +28,65 @@ DEFAULT_MAX_RETRIES: int = 4
 DEFAULT_BASE_BACKOFF_SECONDS: float = 1.0
 DEFAULT_MAX_BACKOFF_SECONDS: float = 30.0
 DEFAULT_MAX_RETRY_SECONDS: float = 45.0
+DEFAULT_MODEL_COOLDOWN_SECONDS: float = 600.0
 DEFAULT_MAX_OUTPUT_TOKENS: int = 2048
 DEFAULT_THINKING_LEVEL: str = "low"
-RETRYABLE_STATUS_CODES: frozenset[int] = frozenset({429, 503})
+RETRYABLE_STATUS_CODES: frozenset[int] = frozenset({429, 503, 504})
 
 _THROTTLE_LOCK = threading.Lock()
 _REQUEST_TIMESTAMPS: deque[float] = deque()
+_COOLDOWN_LOCK = threading.Lock()
+_MODEL_COOLDOWNS: dict[str, float] = {}
 _FENCE_RE = re.compile(r"^```(?:json)?\s*\n?(.*?)\n?```$", re.DOTALL | re.IGNORECASE)
 
 
+class BackupLLMError(Exception):
+    """Sanitized exception raised when the optional backup provider fails."""
+
+    def __init__(self, status_code: int | None, message: str) -> None:
+        super().__init__(message)
+        self.status_code = status_code
+        self.code = status_code
+
+
+def reset_model_cooldowns() -> None:
+    """Clear in-memory model cooldown expirations (useful in unit tests)."""
+    with _COOLDOWN_LOCK:
+        _MODEL_COOLDOWNS.clear()
+
+
 def reset_rate_limiter() -> None:
-    """Clear global RPM throttle history (useful in unit tests)."""
+    """Clear global RPM throttle history and model cooldowns (useful in unit tests)."""
     with _THROTTLE_LOCK:
         _REQUEST_TIMESTAMPS.clear()
+    reset_model_cooldowns()
 
 
 def is_daily_quota_error(exc: Exception) -> bool:
-    """Return True if an exception indicates daily Free Tier quota exhaustion."""
+    """Return True if an exception indicates daily quota exhaustion."""
     upper = str(exc).upper()
     return "GENERATEREQUESTSPERDAY" in upper or "PERDAY" in upper
+
+
+def _is_timeout_error(exc: Exception) -> bool:
+    if isinstance(exc, (TimeoutError, httpx.TimeoutException)):
+        return True
+    for attr in ("code", "status_code"):
+        val = getattr(exc, attr, None)
+        if isinstance(val, int) and val == 504:
+            return True
+    combined = f"{type(exc).__name__} {exc}".upper()
+    return any(
+        marker in combined
+        for marker in ("TIMEOUT", "TIMED OUT", "DEADLINE_EXCEEDED", "504")
+    )
 
 
 def _is_retryable_error(exc: Exception) -> bool:
     if is_daily_quota_error(exc):
         return False
+    if _is_timeout_error(exc):
+        return True
     for attr in ("code", "status_code"):
         val = getattr(exc, attr, None)
         if isinstance(val, int) and val in RETRYABLE_STATUS_CODES:
@@ -58,8 +94,19 @@ def _is_retryable_error(exc: Exception) -> bool:
     upper = str(exc).upper()
     return any(
         marker in upper
-        for marker in ("429", "503", "RESOURCE_EXHAUSTED", "UNAVAILABLE", "RATE LIMIT")
+        for marker in (
+            "429",
+            "503",
+            "RESOURCE_EXHAUSTED",
+            "UNAVAILABLE",
+            "RATE LIMIT",
+            "QUOTA",
+        )
     )
+
+
+def _is_fallthrough_error(exc: Exception) -> bool:
+    return is_daily_quota_error(exc) or _is_retryable_error(exc)
 
 
 def _is_valid_json_object(raw_text: str) -> bool:
@@ -110,7 +157,7 @@ def _extract_response_text(response: Any) -> str:
 
 
 def _extract_token_usage(response: Any) -> dict[str, int] | None:
-    """Extract input/output/total token counts from Gemini response metadata when available."""
+    """Extract input/output/total token counts from SDK response metadata when available."""
     usage = getattr(response, "usage_metadata", None)
     if usage is None:
         return None
@@ -134,12 +181,56 @@ def _extract_token_usage(response: Any) -> dict[str, int] | None:
     if tot_tok is not None:
         result["total_tokens"] = int(tot_tok)
     elif in_tok is not None and out_tok is not None:
-        result["total_tokens"] = int(in_tok) + int(out_tok) + (int(think_tok) if think_tok is not None else 0)
+        result["total_tokens"] = int(in_tok) + int(out_tok) + (
+            int(think_tok) if think_tok is not None else 0
+        )
+    return result or None
+
+
+def _extract_openai_response_text(payload: Any) -> str:
+    if not isinstance(payload, dict):
+        raise ValueError("Backup LLM response payload was not a JSON object")
+    choices = payload.get("choices")
+    if not isinstance(choices, list) or not choices:
+        raise ValueError("Backup LLM response contained no choices")
+    first = choices[0]
+    message = first.get("message") if isinstance(first, dict) else None
+    content = message.get("content") if isinstance(message, dict) else None
+    if isinstance(content, str) and content.strip():
+        return content
+    if isinstance(content, list):
+        parts = [
+            str(part.get("text", ""))
+            for part in content
+            if isinstance(part, dict) and isinstance(part.get("text"), str)
+        ]
+        joined = "".join(parts)
+        if joined.strip():
+            return joined
+    raise ValueError("Backup LLM response contained no text content")
+
+
+def _extract_openai_token_usage(payload: Any) -> dict[str, int] | None:
+    usage = payload.get("usage") if isinstance(payload, dict) else None
+    if not isinstance(usage, dict):
+        return None
+    in_tok = usage.get("prompt_tokens")
+    out_tok = usage.get("completion_tokens")
+    tot_tok = usage.get("total_tokens")
+    result: dict[str, int] = {}
+    if in_tok is not None:
+        result["input_tokens"] = int(in_tok)
+    if out_tok is not None:
+        result["output_tokens"] = int(out_tok)
+    if tot_tok is not None:
+        result["total_tokens"] = int(tot_tok)
+    elif in_tok is not None and out_tok is not None:
+        result["total_tokens"] = int(in_tok) + int(out_tok)
     return result or None
 
 
 class LLMClient:
-    """Gemini LLM client enforcing disk caching, RPM throttling, and backoff."""
+    """LLM gateway enforcing disk caching, RPM throttle, backoff, cooldowns, and fallbacks."""
 
     def __init__(
         self,
@@ -147,6 +238,12 @@ class LLMClient:
         api_key: str | None = None,
         model: str | None = None,
         fallback_models: Sequence[str] = (),
+        enable_backup_provider: bool = True,
+        backup_enabled: bool | None = None,
+        backup_base_url: str | None = None,
+        backup_api_key: str | None = None,
+        backup_model: str | None = None,
+        cooldown_seconds: float | None = None,
         cache_dir: Path | str | None = None,
         rpm_limit: int = DEFAULT_RPM_LIMIT,
         max_retries: int = DEFAULT_MAX_RETRIES,
@@ -156,20 +253,33 @@ class LLMClient:
         max_output_tokens: int | None = None,
         thinking_level: str | None = None,
         client: Any | None = None,
+        http_post_fn: Callable[..., httpx.Response] | None = None,
         sleep_fn: Callable[[float], None] = time.sleep,
         monotonic_fn: Callable[[], float] = time.monotonic,
     ) -> None:
         env_cfg = None
-        if api_key is None or model is None or max_retry_seconds is None or max_output_tokens is None or thinking_level is None:
+        need_env = (
+            api_key is None
+            or model is None
+            or max_retry_seconds is None
+            or max_output_tokens is None
+            or thinking_level is None
+            or cooldown_seconds is None
+            or (enable_backup_provider and backup_enabled is None)
+        )
+        if need_env:
             try:
                 env_cfg = get_env_config()
             except ValueError:
                 if api_key is None or model is None:
                     raise
+
         self._api_key = api_key if api_key is not None else env_cfg.GEMINI_API_KEY  # type: ignore[union-attr]
         self._model = model if model is not None else env_cfg.GEN_MODEL  # type: ignore[union-attr]
         self._fallback_models = tuple(
-            m.strip() for m in fallback_models if m.strip() and m.strip() != self._model
+            dict.fromkeys(
+                m.strip() for m in fallback_models if m.strip() and m.strip() != self._model
+            )
         )
         self._cache_dir = Path(cache_dir) if cache_dir is not None else DEFAULT_CACHE_DIR
         self._rpm_limit = rpm_limit
@@ -183,6 +293,15 @@ class LLMClient:
                 float(env_cfg.LLM_MAX_RETRY_SECONDS)
                 if env_cfg is not None
                 else DEFAULT_MAX_RETRY_SECONDS
+            )
+        )
+        self._cooldown_seconds = (
+            float(cooldown_seconds)
+            if cooldown_seconds is not None
+            else (
+                float(env_cfg.LLM_MODEL_COOLDOWN_SECONDS)
+                if env_cfg is not None
+                else DEFAULT_MODEL_COOLDOWN_SECONDS
             )
         )
         self._max_output_tokens = (
@@ -207,7 +326,56 @@ class LLMClient:
         self._thinking_level: str | None = (
             None if cleaned_thinking in {"", "none", "off"} else cleaned_thinking
         )
+
+        # Optional OpenAI-compatible backup provider resolution (never log keys or full URLs).
+        requested_backup = (
+            bool(backup_enabled)
+            if backup_enabled is not None
+            else (
+                False
+                if client is not None
+                else (bool(env_cfg.BACKUP_LLM_ENABLED) if env_cfg is not None else False)
+            )
+        )
+        raw_base_url = (
+            backup_base_url
+            if backup_base_url is not None
+            else (env_cfg.BACKUP_LLM_BASE_URL if env_cfg is not None else "")
+        )
+        raw_backup_key = (
+            backup_api_key
+            if backup_api_key is not None
+            else (env_cfg.BACKUP_LLM_API_KEY if env_cfg is not None else "")
+        )
+        raw_backup_model = (
+            backup_model
+            if backup_model is not None
+            else (env_cfg.BACKUP_LLM_MODEL if env_cfg is not None else "")
+        )
+
+        self._backup_requested = bool(enable_backup_provider and requested_backup)
+        self._backup_base_url = str(raw_base_url).strip().rstrip("/")
+        self._backup_api_key = str(raw_backup_key).strip()
+        self._backup_model = str(raw_backup_model).strip()
+        self._backup_enabled = False
+        if self._backup_requested:
+            missing: list[str] = []
+            if not self._backup_base_url:
+                missing.append("BACKUP_LLM_BASE_URL")
+            if not self._backup_api_key:
+                missing.append("BACKUP_LLM_API_KEY")
+            if not self._backup_model:
+                missing.append("BACKUP_LLM_MODEL")
+            if missing:
+                logger.warning(
+                    "BACKUP_LLM_ENABLED is true but %s is empty; treating backup LLM provider as disabled.",
+                    ", ".join(missing),
+                )
+            else:
+                self._backup_enabled = True
+
         self._client = client
+        self._http_post = http_post_fn
         self._sleep = sleep_fn
         self._monotonic = monotonic_fn
         self._counter_lock = threading.Lock()
@@ -221,12 +389,22 @@ class LLMClient:
 
     @property
     def fallback_models(self) -> tuple[str, ...]:
-        """Configured fallback models tried only on daily quota exhaustion."""
+        """Configured fallback Gemini models tried after the primary model."""
         return self._fallback_models
 
     @property
+    def backup_enabled(self) -> bool:
+        """True only when the optional backup provider is enabled and validly configured."""
+        return self._backup_enabled
+
+    @property
+    def backup_model(self) -> str | None:
+        """Configured backup provider model name when validly configured, else None."""
+        return self._backup_model if self._backup_enabled else None
+
+    @property
     def uncached_calls(self) -> int:
-        """Number of outbound non-cached SDK calls attempted by this client."""
+        """Number of outbound non-cached LLM calls attempted by this client."""
         with self._counter_lock:
             return self._uncached_calls
 
@@ -274,6 +452,36 @@ class LLMClient:
         }
         tmp.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
         tmp.replace(path)
+
+    def _cooldown_key(self, provider: str, model_name: str) -> str:
+        if provider == "backup":
+            scope = f"backup:{self._backup_base_url}"
+        elif self._client is not None:
+            scope = f"sdk:{id(self._client)}"
+        else:
+            key_digest = hashlib.sha256(self._api_key.encode("utf-8")).hexdigest()[:8]
+            scope = f"api:{key_digest}"
+        return f"{provider}:{scope}:{model_name}"
+
+    def _is_in_cooldown(self, cooldown_key: str) -> bool:
+        if self._cooldown_seconds <= 0.0:
+            return False
+        with _COOLDOWN_LOCK:
+            expires_at = _MODEL_COOLDOWNS.get(cooldown_key)
+            if expires_at is None:
+                return False
+            now = self._monotonic()
+            if now >= expires_at:
+                _MODEL_COOLDOWNS.pop(cooldown_key, None)
+                return False
+            return True
+
+    def _mark_exhausted(self, cooldown_key: str) -> None:
+        if self._cooldown_seconds <= 0.0:
+            return
+        expires_at = self._monotonic() + self._cooldown_seconds
+        with _COOLDOWN_LOCK:
+            _MODEL_COOLDOWNS[cooldown_key] = expires_at
 
     def _wait_for_rpm_slot(self) -> None:
         if self._rpm_limit <= 0:
@@ -368,6 +576,57 @@ class LLMClient:
         )
         return _extract_response_text(response), _extract_token_usage(response)
 
+    def _call_backup_with_usage(
+        self,
+        model_name: str,
+        prompt: str,
+        *,
+        temperature: float,
+        response_mime_type: str | None,
+        remaining_budget: float,
+    ) -> tuple[str, dict[str, int] | None]:
+        with self._counter_lock:
+            self._uncached_calls += 1
+        endpoint = f"{self._backup_base_url}/chat/completions"
+        payload: dict[str, Any] = {
+            "model": model_name,
+            "messages": [{"role": "user", "content": prompt}],
+            "temperature": temperature,
+        }
+        if self._max_output_tokens > 0:
+            payload["max_tokens"] = self._max_output_tokens
+        if response_mime_type == "application/json":
+            payload["response_format"] = {"type": "json_object"}
+
+        timeout_total = max(0.5, min(self._max_retry_seconds, remaining_budget))
+        timeout = httpx.Timeout(timeout=timeout_total, connect=min(10.0, timeout_total))
+        post_fn = self._http_post if self._http_post is not None else httpx.post
+        try:
+            response = post_fn(
+                endpoint,
+                headers={
+                    "Authorization": f"Bearer {self._backup_api_key}",
+                    "Content-Type": "application/json",
+                },
+                json=payload,
+                timeout=timeout,
+            )
+            response.raise_for_status()
+            data = response.json()
+        except httpx.TimeoutException:
+            raise TimeoutError("Backup LLM request timed out") from None
+        except httpx.HTTPStatusError as exc:
+            code = exc.response.status_code
+            raise BackupLLMError(code, f"Backup LLM HTTP error (status={code})") from None
+        except httpx.HTTPError as exc:
+            raise BackupLLMError(
+                None, f"Backup LLM transport error ({type(exc).__name__})"
+            ) from None
+        except json.JSONDecodeError:
+            raise ValueError("Backup LLM returned non-JSON HTTP body") from None
+
+        return _extract_openai_response_text(data), _extract_openai_token_usage(data)
+
     def _call_sdk(
         self,
         model_name: str,
@@ -384,128 +643,16 @@ class LLMClient:
         )
         return text
 
-    def _generate_single_model_with_meta(
-        self,
-        model_name: str,
-        prompt: str,
-        *,
-        temperature: float,
-        response_mime_type: str | None,
-        use_cache: bool,
-    ) -> tuple[str, bool, dict[str, int] | None]:
-        key = self.cache_key(model_name, prompt)
-        if use_cache:
-            cached = self._read_cache(key)
-            if cached is not None:
-                self._record_and_log_call(
-                    model_name=model_name,
-                    cached=True,
-                    attempts=0,
-                    backoff_seconds=0.0,
-                    final_attempt_seconds=0.0,
-                    usage=None,
-                )
-                return cached, True, None
-
-        call_start = self._monotonic()
-        attempts = 0
-        backoff_seconds = 0.0
-        last_exc: Exception | None = None
-        for attempt in range(self._max_retries + 1):
-            self._wait_for_rpm_slot()
-            attempts += 1
-            attempt_start = self._monotonic()
-            try:
-                text, usage = self._call_sdk_with_usage(
-                    model_name,
-                    prompt,
-                    temperature=temperature,
-                    response_mime_type=response_mime_type,
-                )
-                final_attempt_seconds = max(0.0, self._monotonic() - attempt_start)
-                if use_cache:
-                    if (
-                        response_mime_type == "application/json"
-                        and not _is_valid_json_object(text)
-                    ):
-                        logger.warning(
-                            "Skipping LLM disk cache write for invalid JSON output (model=%s)",
-                            model_name,
-                        )
-                    else:
-                        self._write_cache(key, model_name, text)
-                self._record_and_log_call(
-                    model_name=model_name,
-                    cached=False,
-                    attempts=attempts,
-                    backoff_seconds=backoff_seconds,
-                    final_attempt_seconds=final_attempt_seconds,
-                    usage=usage,
-                )
-                return text, False, usage
-            except Exception as exc:  # noqa: BLE001 — inspect SDK error codes cleanly
-                last_exc = exc
-                attempt_elapsed = max(0.0, self._monotonic() - attempt_start)
-                total_elapsed = max(0.0, self._monotonic() - call_start)
-                if not _is_retryable_error(exc) or attempt >= self._max_retries:
-                    self._record_and_log_call(
-                        model_name=model_name,
-                        cached=False,
-                        attempts=attempts,
-                        backoff_seconds=backoff_seconds,
-                        final_attempt_seconds=attempt_elapsed,
-                        usage=None,
-                    )
-                    raise
-                raw_delay = min(
-                    self._max_backoff,
-                    self._base_backoff * (2**attempt) + random.uniform(0.0, 0.25),
-                )
-                remaining_budget = self._max_retry_seconds - total_elapsed
-                if remaining_budget <= 0.0 or raw_delay > remaining_budget:
-                    self._record_and_log_call(
-                        model_name=model_name,
-                        cached=False,
-                        attempts=attempts,
-                        backoff_seconds=backoff_seconds,
-                        final_attempt_seconds=attempt_elapsed,
-                        usage=None,
-                    )
-                    raise TimeoutError(
-                        f"LLM retry budget ({self._max_retry_seconds:.1f}s) exceeded after "
-                        f"{attempts} attempt(s)"
-                    ) from exc
-                logger.warning(
-                    "Retryable LLM error on model=%s (attempt %d/%d): %s; sleeping %.2fs",
-                    model_name,
-                    attempt + 1,
-                    self._max_retries,
-                    type(exc).__name__,
-                    raw_delay,
-                )
-                self._sleep(raw_delay)
-                backoff_seconds += raw_delay
-
-        assert last_exc is not None
-        raise last_exc
-
-    def _generate_single_model(
-        self,
-        model_name: str,
-        prompt: str,
-        *,
-        temperature: float,
-        response_mime_type: str | None,
-        use_cache: bool,
-    ) -> str:
-        text, _, _ = self._generate_single_model_with_meta(
-            model_name,
-            prompt,
-            temperature=temperature,
-            response_mime_type=response_mime_type,
-            use_cache=use_cache,
-        )
-        return text
+    def _build_candidates(self, primary_model: str) -> list[tuple[str, str]]:
+        candidates: list[tuple[str, str]] = [("primary", primary_model)]
+        seen_primary = {primary_model}
+        for fb in self._fallback_models:
+            if fb not in seen_primary:
+                seen_primary.add(fb)
+                candidates.append(("primary", fb))
+        if self._backup_enabled and self._backup_model:
+            candidates.append(("backup", self._backup_model))
+        return candidates
 
     def generate_with_metadata(
         self,
@@ -518,38 +665,207 @@ class LLMClient:
     ) -> tuple[str, str, bool, dict[str, int] | None]:
         """Generate text and return (text, actual_model_used, cached, token_usage)."""
         primary_model = model or self._model
-        candidates = (
-            (primary_model,)
-            if model is not None or not self._fallback_models
-            else (primary_model, *self._fallback_models)
-        )
+        candidates = self._build_candidates(primary_model)
 
+        chain_start = self._monotonic()
+        chain_attempts = 0
+        chain_backoff = 0.0
         last_exc: Exception | None = None
-        for idx, candidate in enumerate(candidates):
-            try:
-                text, cached, usage = self._generate_single_model_with_meta(
-                    candidate,
-                    prompt,
-                    temperature=temperature,
-                    response_mime_type=response_mime_type,
-                    use_cache=use_cache,
-                )
-                if idx > 0:
-                    logger.info("LLM request succeeded using fallback model=%s", candidate)
-                return text, candidate, cached, usage
-            except Exception as exc:  # noqa: BLE001
-                last_exc = exc
-                if is_daily_quota_error(exc) and idx + 1 < len(candidates):
-                    logger.warning(
-                        "Daily quota reached on model=%s; trying fallback model=%s",
-                        candidate,
-                        candidates[idx + 1],
-                    )
-                    continue
-                raise
+        last_candidate = primary_model
+        last_attempt_elapsed = 0.0
 
-        assert last_exc is not None
-        raise last_exc
+        for idx, (provider, candidate) in enumerate(candidates):
+            key = self.cache_key(candidate, prompt)
+            if use_cache:
+                cached = self._read_cache(key)
+                if cached is not None:
+                    self._record_and_log_call(
+                        model_name=candidate,
+                        cached=True,
+                        attempts=0,
+                        backoff_seconds=0.0,
+                        final_attempt_seconds=0.0,
+                        usage=None,
+                    )
+                    return cached, candidate, True, None
+
+            cd_key = self._cooldown_key(provider, candidate)
+            if self._is_in_cooldown(cd_key):
+                logger.info("Skipping LLM model=%s during active cooldown", candidate)
+                continue
+
+            has_next = idx + 1 < len(candidates)
+            for attempt in range(self._max_retries + 1):
+                if idx > 0 and attempt == 0:
+                    elapsed_before_attempt = max(0.0, self._monotonic() - chain_start)
+                    remaining_for_attempt = self._max_retry_seconds - elapsed_before_attempt
+                    if remaining_for_attempt <= 0.0:
+                        self._record_and_log_call(
+                            model_name=last_candidate,
+                            cached=False,
+                            attempts=chain_attempts,
+                            backoff_seconds=chain_backoff,
+                            final_attempt_seconds=last_attempt_elapsed,
+                            usage=None,
+                        )
+                        raise TimeoutError(
+                            f"LLM retry budget ({self._max_retry_seconds:.1f}s) exceeded after "
+                            f"{chain_attempts} attempt(s)"
+                        ) from last_exc
+
+                if provider == "primary":
+                    self._wait_for_rpm_slot()
+
+                chain_attempts += 1
+                attempt_start = self._monotonic()
+                try:
+                    if provider == "backup":
+                        budget_left = max(
+                            0.1,
+                            self._max_retry_seconds - max(0.0, attempt_start - chain_start),
+                        )
+                        text, usage = self._call_backup_with_usage(
+                            candidate,
+                            prompt,
+                            temperature=temperature,
+                            response_mime_type=response_mime_type,
+                            remaining_budget=budget_left,
+                        )
+                    else:
+                        text, usage = self._call_sdk_with_usage(
+                            candidate,
+                            prompt,
+                            temperature=temperature,
+                            response_mime_type=response_mime_type,
+                        )
+                    final_attempt_seconds = max(0.0, self._monotonic() - attempt_start)
+                    if use_cache:
+                        if (
+                            response_mime_type == "application/json"
+                            and not _is_valid_json_object(text)
+                        ):
+                            logger.warning(
+                                "Skipping LLM disk cache write for invalid JSON output (model=%s)",
+                                candidate,
+                            )
+                        else:
+                            self._write_cache(key, candidate, text)
+                    self._record_and_log_call(
+                        model_name=candidate,
+                        cached=False,
+                        attempts=chain_attempts,
+                        backoff_seconds=chain_backoff,
+                        final_attempt_seconds=final_attempt_seconds,
+                        usage=usage,
+                    )
+                    if idx > 0:
+                        logger.info("LLM request succeeded using fallback model=%s", candidate)
+                    return text, candidate, False, usage
+                except Exception as exc:  # noqa: BLE001 — inspect SDK/HTTP errors cleanly
+                    last_exc = exc
+                    last_candidate = candidate
+                    failure_now = self._monotonic()
+                    last_attempt_elapsed = max(0.0, failure_now - attempt_start)
+                    total_elapsed = max(0.0, failure_now - chain_start)
+
+                    if is_daily_quota_error(exc):
+                        self._mark_exhausted(cd_key)
+                        if has_next:
+                            logger.warning(
+                                "Daily quota reached on model=%s; skipping retries and trying next fallback",
+                                candidate,
+                            )
+                            break
+                        self._record_and_log_call(
+                            model_name=candidate,
+                            cached=False,
+                            attempts=chain_attempts,
+                            backoff_seconds=chain_backoff,
+                            final_attempt_seconds=last_attempt_elapsed,
+                            usage=None,
+                        )
+                        raise
+
+                    if not _is_fallthrough_error(exc):
+                        self._record_and_log_call(
+                            model_name=candidate,
+                            cached=False,
+                            attempts=chain_attempts,
+                            backoff_seconds=chain_backoff,
+                            final_attempt_seconds=last_attempt_elapsed,
+                            usage=None,
+                        )
+                        raise
+
+                    raw_delay = min(
+                        self._max_backoff,
+                        self._base_backoff * (2**attempt) + random.uniform(0.0, 0.25),
+                    )
+                    remaining_budget = self._max_retry_seconds - total_elapsed
+                    if (
+                        attempt < self._max_retries
+                        and remaining_budget > 0.0
+                        and raw_delay <= remaining_budget
+                    ):
+                        logger.warning(
+                            "Retryable LLM error on model=%s (attempt %d/%d): %s; sleeping %.2fs",
+                            candidate,
+                            attempt + 1,
+                            self._max_retries,
+                            type(exc).__name__,
+                            raw_delay,
+                        )
+                        self._sleep(raw_delay)
+                        chain_backoff += raw_delay
+                        continue
+
+                    # Retries exhausted or sleep would exceed remaining budget on this model
+                    self._mark_exhausted(cd_key)
+                    if has_next and remaining_budget > 0.0:
+                        logger.warning(
+                            "LLM model=%s unavailable (%s); falling through to next model",
+                            candidate,
+                            type(exc).__name__,
+                        )
+                        break
+
+                    self._record_and_log_call(
+                        model_name=candidate,
+                        cached=False,
+                        attempts=chain_attempts,
+                        backoff_seconds=chain_backoff,
+                        final_attempt_seconds=last_attempt_elapsed,
+                        usage=None,
+                    )
+                    if remaining_budget <= 0.0 or (
+                        attempt < self._max_retries and raw_delay > remaining_budget
+                    ):
+                        raise TimeoutError(
+                            f"LLM retry budget ({self._max_retry_seconds:.1f}s) exceeded after "
+                            f"{chain_attempts} attempt(s)"
+                        ) from exc
+                    raise
+
+        if last_exc is not None:
+            self._record_and_log_call(
+                model_name=last_candidate,
+                cached=False,
+                attempts=chain_attempts,
+                backoff_seconds=chain_backoff,
+                final_attempt_seconds=last_attempt_elapsed,
+                usage=None,
+            )
+            raise last_exc
+
+        self._record_and_log_call(
+            model_name=primary_model,
+            cached=False,
+            attempts=0,
+            backoff_seconds=0.0,
+            final_attempt_seconds=0.0,
+            usage=None,
+        )
+        raise RuntimeError("All configured LLM models are temporarily in cooldown.")
 
     def generate_with_model(
         self,
@@ -579,7 +895,7 @@ class LLMClient:
         response_mime_type: str | None = None,
         use_cache: bool = True,
     ) -> str:
-        """Generate text via Gemini with disk caching, RPM throttle, and backoff."""
+        """Generate text via configured LLM chain with disk caching, RPM throttle, and backoff."""
         text, _ = self.generate_with_model(
             prompt,
             model=model,
