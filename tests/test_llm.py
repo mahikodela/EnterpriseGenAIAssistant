@@ -169,3 +169,88 @@ def test_llm_fails_fast_on_daily_quota_and_rejects_empty_or_blocked_responses(
     )
     with pytest.raises(ValueError, match="blocked or empty"):
         blocked_client.generate("Blocked prompt")
+    assert list((tmp_path / "llm_cache").glob("*.json")) == []
+
+    # Invalid JSON when response_mime_type='application/json' is NOT cached
+    bad_json_sdk, _ = _make_fake_sdk(["not json {{{"])
+    json_client = LLMClient(
+        api_key="test-key",
+        model="model-a",
+        cache_dir=tmp_path / "llm_cache",
+        client=bad_json_sdk,
+    )
+    assert json_client.generate("Prompt", response_mime_type="application/json") == "not json {{{"
+    assert list((tmp_path / "llm_cache").glob("*.json")) == []
+
+
+def test_llm_fallback_models_record_model_used_and_log(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    import logging
+    from src.config import CorpusConfig, DemoUserConfig, RawPathsConfig
+    from src.generation.answer import answer_question
+    from src.schemas import Chunk, QueryRequest, RetrievedChunk
+
+    reset_rate_limiter()
+    sdk, models = _make_fake_sdk(
+        [
+            _RateLimitError(
+                429,
+                "429 RESOURCE_EXHAUSTED GenerateRequestsPerDayPerProjectPerModel-FreeTier",
+            ),
+            '{"answer": "Fallback worked [1].", "cited": [1], "can_answer": true}',
+        ]
+    )
+    llm = LLMClient(
+        api_key="test-key",
+        model="primary-model",
+        fallback_models=["fallback-model-1", "fallback-model-2"],
+        cache_dir=tmp_path / "llm_cache",
+        client=sdk,
+    )
+    cfg = CorpusConfig(
+        corpus_name="fb_test",
+        raw_paths=RawPathsConfig(unstructured=["data/raw/unstructured/pub"], structured=[]),
+        folder_to_access_level={"data/raw/unstructured/pub": "public"},
+        roles={"employee": ["public"]},
+        demo_users=[DemoUserConfig(username="e", password="p", role="employee")],
+        structured_sources=[],
+        refusal_score_threshold=0.2,
+        chunk_size=384,
+        chunk_overlap=48,
+    )
+    req = QueryRequest.model_validate(
+        {"question": "Test fallback?", "role": "employee"},
+        context={"corpus_config": cfg},
+    )
+    retrieved = [
+        RetrievedChunk(
+            chunk=Chunk(
+                id="c1",
+                text="Guide > Info\n\nFallback model verification content.",
+                source="data/raw/unstructured/pub/guide.md",
+                page=None,
+                section="Info",
+                doc_type="md",
+                access_level="public",
+                content_hash="h1",
+                metadata={"title": "Guide"},
+            ),
+            score=0.9,
+            retriever="dense",
+        )
+    ]
+
+    with caplog.at_level(logging.INFO):
+        resp = answer_question(
+            req,
+            corpus_config=cfg,
+            retriever=lambda _q, _k, _lvls: retrieved,
+            llm=llm,
+        )
+
+    assert resp.refused is False
+    assert resp.model_used == "fallback-model-1"
+    assert resp.metadata["model"] == "fallback-model-1"
+    assert [c["model"] for c in models.calls] == ["primary-model", "fallback-model-1"]
+    assert "fallback-model-1" in caplog.text

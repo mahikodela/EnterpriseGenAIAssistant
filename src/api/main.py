@@ -71,6 +71,7 @@ def build_pipeline(
     auth_db_path: Path | str | None = None,
     auth_secret: str | None = None,
     rate_limiter: LoginRateLimiter | None = None,
+    enable_model_fallbacks: bool = False,
     top_k: int = 5,
 ) -> RAGPipeline:
     """Assemble corpus config, VectorStore, LLM client, and seeded auth context."""
@@ -80,10 +81,19 @@ def build_pipeline(
         )
     cfg = corpus_config if corpus_config is not None else get_corpus_config()
     store = vector_store if vector_store is not None else VectorStore()
-    llm_client = llm if llm is not None else LLMClient()
+
+    need_env = (
+        llm is None
+        or (auth_context is None and (auth_db_path is None or auth_secret is None))
+    )
+    env_cfg = get_env_config() if need_env else None
+    if llm is not None:
+        llm_client: LLMGenerator = llm
+    else:
+        fallbacks = env_cfg.gen_model_fallbacks if (enable_model_fallbacks and env_cfg is not None) else ()
+        llm_client = LLMClient(fallback_models=fallbacks)
 
     if auth_context is None:
-        env_cfg = get_env_config() if (auth_db_path is None or auth_secret is None) else None
         resolved_secret = validate_auth_secret(
             auth_secret if auth_secret is not None else env_cfg.AUTH_SECRET  # type: ignore[union-attr]
         )
@@ -133,7 +143,7 @@ def create_app(
 
     def get_pipeline() -> RAGPipeline:
         if holder["pipeline"] is None:
-            holder["pipeline"] = build_pipeline()
+            holder["pipeline"] = build_pipeline(enable_model_fallbacks=True)
         return holder["pipeline"]  # type: ignore[return-value]
 
     @asynccontextmanager

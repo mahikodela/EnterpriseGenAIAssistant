@@ -127,3 +127,51 @@ def test_api_health_roles_and_query(tmp_path: Path) -> None:
     # Empty question still returns 422
     bad_req = client.post("/query", json={"question": ""})
     assert bad_req.status_code == 422
+
+
+def test_build_pipeline_fallbacks_enabled_only_when_requested(
+    tmp_path: Path, monkeypatch
+) -> None:
+    monkeypatch.setenv("GEMINI_API_KEY", "test-key")
+    monkeypatch.setenv("GEN_MODEL", "primary-m")
+    monkeypatch.setenv("GEN_MODEL_FALLBACKS", "fb-m1, fb-m2, primary-m")
+    monkeypatch.setenv("JUDGE_MODEL", "judge-m")
+    monkeypatch.setenv("EMBED_MODEL", "embed-m")
+    monkeypatch.setenv("RERANK_MODEL", "rerank-m")
+    monkeypatch.setenv("AUTH_SECRET", "test-only-auth-secret-at-least-32-bytes-long")
+    monkeypatch.setenv("AUTH_DB_PATH", str(tmp_path / "auth.db"))
+    monkeypatch.setenv("CHROMA_DIR", str(tmp_path / "chroma"))
+
+    import src.config as cfg_mod
+
+    monkeypatch.setattr(cfg_mod, "DEFAULT_ENV_PATH", tmp_path / ".missing.env")
+    cfg_mod.clear_config_cache()
+
+    cfg = CorpusConfig(
+        corpus_name="fb_pipe",
+        raw_paths=RawPathsConfig(unstructured=[], structured=[]),
+        folder_to_access_level={},
+        roles={"employee": ["public"]},
+        demo_users=[DemoUserConfig(username="e", password="p", role="employee")],
+        structured_sources=[],
+        refusal_score_threshold=0.5,
+        chunk_size=384,
+        chunk_overlap=48,
+    )
+    store = VectorStore(
+        persist_dir=tmp_path / "chroma",
+        collection_name="fb_chunks",
+        embedder=_FakeEmbedder(),
+        query_instruction="",
+    )
+
+    eval_pipe = build_pipeline("dense_only", corpus_config=cfg, vector_store=store)
+    assert eval_pipe.llm.fallback_models == ()  # type: ignore[attr-defined]
+
+    api_pipe = build_pipeline(
+        "dense_only",
+        corpus_config=cfg,
+        vector_store=store,
+        enable_model_fallbacks=True,
+    )
+    assert api_pipe.llm.fallback_models == ("fb-m1", "fb-m2")  # type: ignore[attr-defined]

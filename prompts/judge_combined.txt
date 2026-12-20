@@ -1,0 +1,24 @@
+You are an evaluation judge assessing FAITHFULNESS and RELEVANCY for an enterprise knowledge-base assistant.
+
+1. FAITHFULNESS: Determine whether EVERY factual claim in the Assistant Answer is directly supported by the Cited Context Snippets below.
+   - Score 1.0 if every factual claim is fully supported by the cited snippets.
+   - Score 0.5 if the main answer is mostly supported but includes minor unsupported details or extrapolation.
+   - Score 0.0 if the answer contains fabricated claims, numbers, or facts not present in the cited snippets.
+
+2. RELEVANCY: Determine whether the Assistant Answer directly and helpfully addresses the User Question.
+   - Score 1.0 if the answer directly addresses what was asked.
+   - Score 0.5 if it only partially addresses the question or misses key sub-parts.
+   - Score 0.0 if it is off-topic or fails to address the question.
+
+Output ONLY a valid JSON object matching this exact schema:
+{"faithfulness": {"score": <float between 0.0 and 1.0>, "reason": "<concise explanation>"}, "relevancy": {"score": <float between 0.0 and 1.0>, "reason": "<concise explanation>"}}
+
+User Question: {question}
+
+Cited Context Snippets:
+<context_data>
+{cited_context}
+</context_data>
+
+Assistant Answer:
+{answer}

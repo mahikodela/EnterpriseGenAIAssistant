@@ -25,6 +25,7 @@ class EnvConfig(BaseModel):
 
     GEMINI_API_KEY: str = Field(min_length=1)
     GEN_MODEL: str = Field(min_length=1)
+    GEN_MODEL_FALLBACKS: str = ""
     JUDGE_MODEL: str = Field(min_length=1)
     EMBED_MODEL: str = Field(min_length=1)
     RERANK_MODEL: str = Field(min_length=1)
@@ -88,6 +89,18 @@ class EnvConfig(BaseModel):
         """Resolved Path for the SQLite user authentication database."""
         raw = Path(self.AUTH_DB_PATH)
         return raw if raw.is_absolute() else PROJECT_ROOT / raw
+
+    @property
+    def gen_model_fallbacks(self) -> list[str]:
+        """Optional ordered fallback generation models parsed from GEN_MODEL_FALLBACKS."""
+        seen: set[str] = {self.GEN_MODEL}
+        fallbacks: list[str] = []
+        for raw_item in self.GEN_MODEL_FALLBACKS.split(","):
+            candidate = raw_item.strip()
+            if candidate and candidate not in seen:
+                seen.add(candidate)
+                fallbacks.append(candidate)
+        return fallbacks
 
 
 class RawPathsConfig(BaseModel):

@@ -1,4 +1,4 @@
-"""Single Gemini LLM gateway with disk caching, exponential backoff, and RPM throttle."""
+"""Single Gemini LLM gateway with disk caching, exponential backoff, RPM throttle, and optional fallbacks."""
 
 from __future__ import annotations
 
@@ -6,12 +6,13 @@ import hashlib
 import json
 import logging
 import random
+import re
 import threading
 import time
 from collections import deque
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Callable
+from typing import Any, Callable, Sequence
 
 from google import genai
 from google.genai import types
@@ -29,6 +30,7 @@ RETRYABLE_STATUS_CODES: frozenset[int] = frozenset({429, 503})
 
 _THROTTLE_LOCK = threading.Lock()
 _REQUEST_TIMESTAMPS: deque[float] = deque()
+_FENCE_RE = re.compile(r"^```(?:json)?\s*\n?(.*?)\n?```$", re.DOTALL | re.IGNORECASE)
 
 
 def reset_rate_limiter() -> None:
@@ -37,20 +39,43 @@ def reset_rate_limiter() -> None:
         _REQUEST_TIMESTAMPS.clear()
 
 
+def is_daily_quota_error(exc: Exception) -> bool:
+    """Return True if an exception indicates daily Free Tier quota exhaustion."""
+    upper = str(exc).upper()
+    return "GENERATEREQUESTSPERDAY" in upper or "PERDAY" in upper
+
+
 def _is_retryable_error(exc: Exception) -> bool:
-    msg = str(exc)
-    upper = msg.upper()
-    # Daily Free Tier quota exhaustion will not recover within seconds; fail fast.
-    if "GENERATEREQUESTSPERDAY" in upper or "PERDAY" in upper:
+    if is_daily_quota_error(exc):
         return False
     for attr in ("code", "status_code"):
         val = getattr(exc, attr, None)
         if isinstance(val, int) and val in RETRYABLE_STATUS_CODES:
             return True
+    upper = str(exc).upper()
     return any(
         marker in upper
         for marker in ("429", "503", "RESOURCE_EXHAUSTED", "UNAVAILABLE", "RATE LIMIT")
     )
+
+
+def _is_valid_json_object(raw_text: str) -> bool:
+    cleaned = raw_text.strip()
+    match = _FENCE_RE.match(cleaned)
+    if match:
+        cleaned = match.group(1).strip()
+    try:
+        parsed = json.loads(cleaned)
+    except json.JSONDecodeError:
+        start = cleaned.find("{")
+        end = cleaned.rfind("}")
+        if start == -1 or end == -1 or end <= start:
+            return False
+        try:
+            parsed = json.loads(cleaned[start : end + 1])
+        except json.JSONDecodeError:
+            return False
+    return isinstance(parsed, dict)
 
 
 def _extract_response_text(response: Any) -> str:
@@ -89,6 +114,7 @@ class LLMClient:
         *,
         api_key: str | None = None,
         model: str | None = None,
+        fallback_models: Sequence[str] = (),
         cache_dir: Path | str | None = None,
         rpm_limit: int = DEFAULT_RPM_LIMIT,
         max_retries: int = DEFAULT_MAX_RETRIES,
@@ -101,6 +127,9 @@ class LLMClient:
         env_cfg = get_env_config() if (api_key is None or model is None) else None
         self._api_key = api_key if api_key is not None else env_cfg.GEMINI_API_KEY  # type: ignore[union-attr]
         self._model = model if model is not None else env_cfg.GEN_MODEL  # type: ignore[union-attr]
+        self._fallback_models = tuple(
+            m.strip() for m in fallback_models if m.strip() and m.strip() != self._model
+        )
         self._cache_dir = Path(cache_dir) if cache_dir is not None else DEFAULT_CACHE_DIR
         self._rpm_limit = rpm_limit
         self._max_retries = max_retries
@@ -109,11 +138,24 @@ class LLMClient:
         self._client = client
         self._sleep = sleep_fn
         self._monotonic = monotonic_fn
+        self._counter_lock = threading.Lock()
+        self._uncached_calls: int = 0
 
     @property
     def model(self) -> str:
-        """Configured default generation model name."""
+        """Configured primary generation model name."""
         return self._model
+
+    @property
+    def fallback_models(self) -> tuple[str, ...]:
+        """Configured fallback models tried only on daily quota exhaustion."""
+        return self._fallback_models
+
+    @property
+    def uncached_calls(self) -> int:
+        """Number of outbound non-cached SDK calls attempted by this client."""
+        with self._counter_lock:
+            return self._uncached_calls
 
     def _get_client(self) -> Any:
         if self._client is None:
@@ -126,6 +168,16 @@ class LLMClient:
         payload = f"{model_name}\n{prompt}".encode("utf-8")
         return hashlib.sha256(payload).hexdigest()
 
+    def is_cached(self, prompt: str, *, model: str | None = None) -> bool:
+        """Return True if an exact (model, prompt) response is cached on disk."""
+        target_model = model or self._model
+        return self._read_cache(self.cache_key(target_model, prompt)) is not None
+
+    def read_cached(self, prompt: str, *, model: str | None = None) -> str | None:
+        """Read cached text for (model, prompt) without making any API call."""
+        target_model = model or self._model
+        return self._read_cache(self.cache_key(target_model, prompt))
+
     def _read_cache(self, key: str) -> str | None:
         path = self._cache_dir / f"{key}.json"
         if not path.is_file():
@@ -135,7 +187,7 @@ class LLMClient:
         except (OSError, json.JSONDecodeError):
             return None
         text = data.get("text") if isinstance(data, dict) else None
-        return text if isinstance(text, str) else None
+        return text if isinstance(text, str) and text.strip() else None
 
     def _write_cache(self, key: str, model_name: str, text: str) -> None:
         self._cache_dir.mkdir(parents=True, exist_ok=True)
@@ -173,6 +225,8 @@ class LLMClient:
         temperature: float,
         response_mime_type: str | None,
     ) -> str:
+        with self._counter_lock:
+            self._uncached_calls += 1
         client = self._get_client()
         config_kwargs: dict[str, Any] = {"temperature": temperature}
         if response_mime_type is not None:
@@ -185,19 +239,16 @@ class LLMClient:
         )
         return _extract_response_text(response)
 
-    def generate(
+    def _generate_single_model(
         self,
+        model_name: str,
         prompt: str,
         *,
-        model: str | None = None,
-        temperature: float = 0.0,
-        response_mime_type: str | None = None,
-        use_cache: bool = True,
+        temperature: float,
+        response_mime_type: str | None,
+        use_cache: bool,
     ) -> str:
-        """Generate text via Gemini with disk caching, RPM throttle, and backoff."""
-        target_model = model or self._model
-        key = self.cache_key(target_model, prompt)
-
+        key = self.cache_key(model_name, prompt)
         if use_cache:
             cached = self._read_cache(key)
             if cached is not None:
@@ -208,13 +259,22 @@ class LLMClient:
             self._wait_for_rpm_slot()
             try:
                 text = self._call_sdk(
-                    target_model,
+                    model_name,
                     prompt,
                     temperature=temperature,
                     response_mime_type=response_mime_type,
                 )
                 if use_cache:
-                    self._write_cache(key, target_model, text)
+                    if (
+                        response_mime_type == "application/json"
+                        and not _is_valid_json_object(text)
+                    ):
+                        logger.warning(
+                            "Skipping LLM disk cache write for invalid JSON output (model=%s)",
+                            model_name,
+                        )
+                    else:
+                        self._write_cache(key, model_name, text)
                 return text
             except Exception as exc:  # noqa: BLE001 — inspect SDK error codes cleanly
                 last_exc = exc
@@ -225,13 +285,77 @@ class LLMClient:
                     self._base_backoff * (2**attempt) + random.uniform(0.0, 0.25),
                 )
                 logger.warning(
-                    "Retryable LLM error (attempt %d/%d): %s; sleeping %.2fs",
+                    "Retryable LLM error on model=%s (attempt %d/%d): %s; sleeping %.2fs",
+                    model_name,
                     attempt + 1,
                     self._max_retries,
-                    exc,
+                    type(exc).__name__,
                     delay,
                 )
                 self._sleep(delay)
 
         assert last_exc is not None
         raise last_exc
+
+    def generate_with_model(
+        self,
+        prompt: str,
+        *,
+        model: str | None = None,
+        temperature: float = 0.0,
+        response_mime_type: str | None = None,
+        use_cache: bool = True,
+    ) -> tuple[str, str]:
+        """Generate text and return (text, actual_model_used)."""
+        primary_model = model or self._model
+        candidates = (
+            (primary_model,)
+            if model is not None or not self._fallback_models
+            else (primary_model, *self._fallback_models)
+        )
+
+        last_exc: Exception | None = None
+        for idx, candidate in enumerate(candidates):
+            try:
+                text = self._generate_single_model(
+                    candidate,
+                    prompt,
+                    temperature=temperature,
+                    response_mime_type=response_mime_type,
+                    use_cache=use_cache,
+                )
+                if idx > 0:
+                    logger.info("LLM request succeeded using fallback model=%s", candidate)
+                return text, candidate
+            except Exception as exc:  # noqa: BLE001
+                last_exc = exc
+                if is_daily_quota_error(exc) and idx + 1 < len(candidates):
+                    logger.warning(
+                        "Daily quota reached on model=%s; trying fallback model=%s",
+                        candidate,
+                        candidates[idx + 1],
+                    )
+                    continue
+                raise
+
+        assert last_exc is not None
+        raise last_exc
+
+    def generate(
+        self,
+        prompt: str,
+        *,
+        model: str | None = None,
+        temperature: float = 0.0,
+        response_mime_type: str | None = None,
+        use_cache: bool = True,
+    ) -> str:
+        """Generate text via Gemini with disk caching, RPM throttle, and backoff."""
+        text, _ = self.generate_with_model(
+            prompt,
+            model=model,
+            temperature=temperature,
+            response_mime_type=response_mime_type,
+            use_cache=use_cache,
+        )
+        return text

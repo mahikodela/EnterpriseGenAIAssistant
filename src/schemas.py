@@ -4,7 +4,14 @@ from __future__ import annotations
 
 from typing import Any, Literal
 
-from pydantic import BaseModel, ConfigDict, Field, ValidationInfo, field_validator
+from pydantic import (
+    BaseModel,
+    ConfigDict,
+    Field,
+    ValidationInfo,
+    field_validator,
+    model_validator,
+)
 
 AccessLevel = Literal["public", "internal", "confidential"]
 
@@ -88,6 +95,8 @@ class AnswerResponse(BaseModel):
     confidence: float = Field(ge=0.0, le=1.0)
     trace_id: str = Field(min_length=1)
     latency_ms: float = Field(ge=0.0)
+    model_used: str | None = None
+    metadata: dict[str, Any] = Field(default_factory=dict)
 
 
 class QueryPayload(BaseModel):
@@ -144,6 +153,14 @@ class GoldenItem(BaseModel):
     role: str = Field(min_length=1)
     expected_sources: list[str] = Field(default_factory=list)
     reference_answer: str
+    expect_refusal: bool | None = None
+
+    @model_validator(mode="after")
+    def set_default_expect_refusal(self) -> GoldenItem:
+        """Default expect_refusal to True for unanswerable/adversarial, else False."""
+        if self.expect_refusal is None:
+            self.expect_refusal = self.category in ("unanswerable", "adversarial")
+        return self
 
 
 class JudgeScore(BaseModel):
@@ -157,6 +174,7 @@ class EvalItemResult(BaseModel):
     """Per-item evaluation record persisted incrementally during runner execution."""
 
     id: str = Field(min_length=1)
+    status: Literal["ok", "error"] = "ok"
     category: GoldenCategory
     question: str
     role: str
@@ -169,9 +187,9 @@ class EvalItemResult(BaseModel):
     hit_rate_at_5: float | None = Field(default=None, ge=0.0, le=1.0)
     mrr: float | None = Field(default=None, ge=0.0, le=1.0)
     recall_at_5: float | None = Field(default=None, ge=0.0, le=1.0)
-    faithfulness: JudgeScore
-    relevancy: JudgeScore
-    refusal_accuracy: JudgeScore
+    faithfulness: JudgeScore | None = None
+    relevancy: JudgeScore | None = None
+    refusal_accuracy: JudgeScore | None = None
     latency_ms: float = Field(ge=0.0)
     trace_id: str = ""
 
@@ -180,12 +198,13 @@ class CategorySummary(BaseModel):
     """Aggregated evaluation metrics for a single category or overall summary."""
 
     count: int = Field(ge=0)
+    error_count: int = Field(default=0, ge=0)
     hit_rate_at_5: float | None = None
     mrr: float | None = None
     recall_at_5: float | None = None
-    faithfulness: float = 0.0
-    relevancy: float = 0.0
-    refusal_accuracy: float = 0.0
+    faithfulness: float | None = None
+    relevancy: float | None = None
+    refusal_accuracy: float | None = None
     refusal_rate: float = 0.0
 
 
@@ -197,6 +216,9 @@ class EvalReport(BaseModel):
     retrieval_metrics_computed: bool = True
     created_at: str = Field(min_length=1)
     total_items: int = Field(ge=0)
+    valid_items: int = Field(default=0, ge=0)
+    error_count: int = Field(default=0, ge=0)
+    stopped_early_reason: str | None = None
     p50_latency_ms: float = Field(ge=0.0)
     p95_latency_ms: float = Field(ge=0.0)
     overall: CategorySummary

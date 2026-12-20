@@ -209,8 +209,15 @@ def answer_question(
         history=request.history,
         template_path=prompt_path,
     )
+    model_used: str | None = getattr(llm, "model", None)
     try:
-        raw_output = llm.generate(prompt, response_mime_type="application/json")
+        gen_with_model = getattr(llm, "generate_with_model", None)
+        if callable(gen_with_model):
+            raw_output, model_used = gen_with_model(
+                prompt, response_mime_type="application/json"
+            )
+        else:
+            raw_output = llm.generate(prompt, response_mime_type="application/json")
     except Exception as exc:  # noqa: BLE001 — return structured refusal instead of HTTP 500
         reason, user_msg = _classify_llm_failure(exc)
         logger.warning(
@@ -227,6 +234,8 @@ def answer_question(
             confidence=confidence,
             trace_id=active_trace,
             latency_ms=round((time.perf_counter() - start) * 1000.0, 2),
+            model_used=model_used,
+            metadata={"model": model_used} if model_used else {},
         )
 
     if not isinstance(raw_output, str) or not raw_output.strip():
@@ -238,6 +247,8 @@ def answer_question(
             confidence=confidence,
             trace_id=active_trace,
             latency_ms=round((time.perf_counter() - start) * 1000.0, 2),
+            model_used=model_used,
+            metadata={"model": model_used} if model_used else {},
         )
 
     try:
@@ -252,6 +263,8 @@ def answer_question(
             confidence=confidence,
             trace_id=active_trace,
             latency_ms=round((time.perf_counter() - start) * 1000.0, 2),
+            model_used=model_used,
+            metadata={"model": model_used} if model_used else {},
         )
 
     can_answer = bool(payload.get("can_answer", False))
@@ -259,6 +272,11 @@ def answer_question(
     raw_cited = payload.get("cited") or []
 
     if not can_answer or not raw_answer:
+        logger.info(
+            "Answer refused by model (trace_id=%s, model=%s)",
+            active_trace,
+            model_used or "unknown",
+        )
         return AnswerResponse(
             answer=raw_answer or INSUFFICIENT_CONTEXT_MESSAGE,
             citations=[],
@@ -267,6 +285,8 @@ def answer_question(
             confidence=confidence,
             trace_id=active_trace,
             latency_ms=round((time.perf_counter() - start) * 1000.0, 2),
+            model_used=model_used,
+            metadata={"model": model_used} if model_used else {},
         )
 
     allowed_set = set(allowed_levels)
@@ -298,6 +318,12 @@ def answer_question(
             )
 
     cleaned_answer = _strip_invalid_inline_citations(raw_answer, seen_indices)
+    logger.info(
+        "Answer generated (trace_id=%s, model=%s, citations=%d)",
+        active_trace,
+        model_used or "unknown",
+        len(citations),
+    )
     return AnswerResponse(
         answer=cleaned_answer,
         citations=citations,
@@ -306,4 +332,6 @@ def answer_question(
         confidence=confidence,
         trace_id=active_trace,
         latency_ms=round((time.perf_counter() - start) * 1000.0, 2),
+        model_used=model_used,
+        metadata={"model": model_used} if model_used else {},
     )
