@@ -5,8 +5,9 @@ from __future__ import annotations
 import logging
 import os
 from contextlib import asynccontextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
+import time
 from typing import Any, AsyncIterator, Sequence
 
 from fastapi import Depends, FastAPI, HTTPException
@@ -21,9 +22,18 @@ from src.auth.tokens import (
     validate_auth_secret,
 )
 from src.config import CorpusConfig, get_corpus_config, get_env_config
-from src.generation.answer import LLMGenerator, RetrieverFn, answer_question
+from src.generation.answer import (
+    LLMGenerator,
+    QueryRewriterFn,
+    RetrieverFn,
+    answer_question,
+)
 from src.generation.llm import LLMClient
+from src.retrieval.bm25 import BM25Index
 from src.retrieval.dense import retrieve as dense_retrieve
+from src.retrieval.hybrid import retrieve_with_stages as hybrid_retrieve_with_stages
+from src.retrieval.rerank import Reranker
+from src.retrieval.rewrite import rewrite as rewrite_query
 from src.schemas import (
     AccessLevel,
     AnswerResponse,
@@ -39,16 +49,65 @@ from src.store.vectorstore import VectorStore
 logger = logging.getLogger(__name__)
 
 
+SUPPORTED_PIPELINE_CONFIGS: tuple[str, ...] = (
+    "dense_only",
+    "hybrid",
+    "hybrid_rerank",
+    "hybrid_rerank_rewrite",
+)
+
+
+@dataclass
+class RetrievalStageOutput:
+    """Intermediate and final outputs from running a pipeline's retrieval stages."""
+
+    results: list[RetrievedChunk]
+    fused_pool: list[RetrievedChunk]
+    stage_latencies_ms: dict[str, float]
+
+
 @dataclass
 class RAGPipeline:
     """Assembled RAG and authentication components exposed to API routes."""
 
     corpus_config: CorpusConfig
     vector_store: VectorStore
-    llm: LLMGenerator
+    llm: LLMGenerator | None
     retriever: RetrieverFn
-    auth_context: AuthContext
+    auth_context: AuthContext | None = None
     top_k: int = 5
+    config_name: str = "dense_only"
+    query_rewriter: QueryRewriterFn | None = None
+    _stage_retriever: Any = field(default=None, repr=False)
+    _default_retriever: RetrieverFn | None = field(default=None, repr=False)
+    embed_model: str = ""
+    rerank_model: str = ""
+
+    def retrieve_with_stages(
+        self,
+        question: str,
+        *,
+        role: str,
+        history: Sequence[dict[str, str]] = (),
+        k: int | None = None,
+    ) -> RetrievalStageOutput:
+        """Run retrieval stages for *question* under *role*, recording stage timings."""
+        allowed_levels = self.corpus_config.roles[role]
+        active_k = self.top_k if k is None else k
+        if (
+            self._stage_retriever is not None
+            and (self._default_retriever is None or self.retriever is self._default_retriever)
+        ):
+            return self._stage_retriever(question, active_k, allowed_levels, history)
+
+        dense_start = time.perf_counter()
+        results = self.retriever(question, active_k, allowed_levels)
+        dense_ms = round((time.perf_counter() - dense_start) * 1000.0, 2)
+        return RetrievalStageOutput(
+            results=results,
+            fused_pool=list(results),
+            stage_latencies_ms={"dense": dense_ms},
+        )
 
     def query(self, request: QueryRequest) -> AnswerResponse:
         """Execute end-to-end grounded retrieval and answer generation."""
@@ -56,6 +115,7 @@ class RAGPipeline:
             request,
             corpus_config=self.corpus_config,
             retriever=self.retriever,
+            query_rewriter=self.query_rewriter,
             llm=self.llm,
             k=self.top_k,
         )
@@ -66,63 +126,177 @@ def build_pipeline(
     *,
     corpus_config: CorpusConfig | None = None,
     vector_store: VectorStore | None = None,
+    bm25_index: BM25Index | None = None,
+    reranker: Reranker | None = None,
     llm: LLMGenerator | None = None,
     auth_context: AuthContext | None = None,
     auth_db_path: Path | str | None = None,
     auth_secret: str | None = None,
     rate_limiter: LoginRateLimiter | None = None,
     enable_model_fallbacks: bool = False,
+    skip_llm: bool = False,
+    skip_auth: bool = False,
     top_k: int = 5,
 ) -> RAGPipeline:
-    """Assemble corpus config, VectorStore, LLM client, and seeded auth context."""
-    if config_name != "dense_only":
+    """Assemble corpus config, retrievers, LLM client, and optional auth context."""
+    if config_name not in SUPPORTED_PIPELINE_CONFIGS:
+        supported = ", ".join(repr(name) for name in SUPPORTED_PIPELINE_CONFIGS)
         raise ValueError(
-            f"Unknown pipeline config {config_name!r}. Supported configs: 'dense_only'."
+            f"Unknown pipeline config {config_name!r}. Supported configs: {supported}."
         )
     cfg = corpus_config if corpus_config is not None else get_corpus_config()
     store = vector_store if vector_store is not None else VectorStore()
 
-    need_env = (
-        llm is None
-        or (auth_context is None and (auth_db_path is None or auth_secret is None))
-    )
-    env_cfg = get_env_config() if need_env else None
-    if llm is not None:
-        llm_client: LLMGenerator = llm
-    else:
-        fallbacks = env_cfg.gen_model_fallbacks if (enable_model_fallbacks and env_cfg is not None) else ()
-        llm_client = LLMClient(fallback_models=fallbacks)
+    need_llm = not skip_llm and llm is None
+    need_auth = not skip_auth and auth_context is None and (auth_db_path is None or auth_secret is None)
+    try:
+        env_cfg = get_env_config()
+    except ValueError:
+        if need_llm or need_auth:
+            raise
+        env_cfg = None  # type: ignore[assignment]
 
-    if auth_context is None:
-        resolved_secret = validate_auth_secret(
-            auth_secret if auth_secret is not None else env_cfg.AUTH_SECRET  # type: ignore[union-attr]
-        )
-        resolved_db = (
-            Path(auth_db_path)
-            if auth_db_path is not None
-            else env_cfg.auth_db_path  # type: ignore[union-attr]
-        )
+    llm_client: LLMGenerator | None
+    if llm is not None:
+        llm_client = llm
+    elif need_llm:
+        fallbacks = env_cfg.gen_model_fallbacks if enable_model_fallbacks else ()
+        llm_client = LLMClient(fallback_models=fallbacks)
+    else:
+        llm_client = None
+
+    resolved_auth_context: AuthContext | None = auth_context
+    if resolved_auth_context is None and not skip_auth:
+        if need_auth:
+            resolved_secret = validate_auth_secret(env_cfg.AUTH_SECRET)
+        else:
+            resolved_secret = validate_auth_secret(
+                auth_secret if auth_secret is not None else env_cfg.AUTH_SECRET
+            )
+        resolved_db = Path(auth_db_path) if auth_db_path is not None else env_cfg.auth_db_path
         user_store = UserStore(resolved_db)
         user_store.seed_demo_users(cfg.demo_users)
-        auth_context = AuthContext(
+        resolved_auth_context = AuthContext(
             user_store=user_store,
             corpus_config=cfg,
             auth_secret=resolved_secret,
             rate_limiter=rate_limiter if rate_limiter is not None else LoginRateLimiter(),
         )
 
-    def _retrieve(
-        query: str, k: int, allowed_levels: Sequence[AccessLevel]
+    def _dense_fn(
+        query: str, limit: int, allowed_levels: Sequence[AccessLevel]
     ) -> list[RetrievedChunk]:
-        return dense_retrieve(query, k, allowed_levels, vector_store=store)
+        return dense_retrieve(query, limit, allowed_levels, vector_store=store)
+
+    active_bm25 = bm25_index if bm25_index is not None else (
+        BM25Index() if config_name != "dense_only" else None
+    )
+    uses_rerank = config_name in ("hybrid_rerank", "hybrid_rerank_rewrite")
+    active_reranker = reranker if reranker is not None else (
+        Reranker() if uses_rerank else None
+    )
+    uses_rewrite = config_name == "hybrid_rerank_rewrite"
+
+    def _rewrite(question: str, history: Sequence[dict[str, str]]) -> str:
+        if not history or llm_client is None:
+            return question
+        return rewrite_query(question, history, llm=llm_client)
+
+    active_rewriter: QueryRewriterFn | None = _rewrite if uses_rewrite else None
+
+    def _stage_retrieve(
+        question: str,
+        limit: int,
+        allowed_levels: Sequence[AccessLevel],
+        history: Sequence[dict[str, str]] = (),
+    ) -> RetrievalStageOutput:
+        search_query = question
+        stage_latencies: dict[str, float] = {}
+        if uses_rewrite:
+            rw_start = time.perf_counter()
+            search_query = _rewrite(question, history)
+            stage_latencies["rewrite"] = round((time.perf_counter() - rw_start) * 1000.0, 2)
+
+        if config_name == "dense_only":
+            dense_start = time.perf_counter()
+            dense_results = _dense_fn(search_query, limit, allowed_levels)
+            stage_latencies["dense"] = round((time.perf_counter() - dense_start) * 1000.0, 2)
+            return RetrievalStageOutput(
+                results=dense_results,
+                fused_pool=list(dense_results),
+                stage_latencies_ms=stage_latencies,
+            )
+
+        hybrid_out = hybrid_retrieve_with_stages(
+            search_query,
+            limit,
+            allowed_levels,
+            dense_fn=_dense_fn,
+            bm25_index=active_bm25,
+            candidate_k=cfg.hybrid_candidate_k,
+            rrf_k=cfg.rrf_k,
+        )
+        stage_latencies.update(hybrid_out.stage_latencies_ms)
+        if not uses_rerank or active_reranker is None:
+            return RetrievalStageOutput(
+                results=hybrid_out.results,
+                fused_pool=hybrid_out.fused_pool,
+                stage_latencies_ms=stage_latencies,
+            )
+
+        rerank_start = time.perf_counter()
+        reranked = active_reranker.rerank(
+            search_query,
+            hybrid_out.fused_pool,
+            top_k=limit,
+            max_candidates=cfg.rerank_candidates,
+        )
+        stage_latencies["rerank"] = round((time.perf_counter() - rerank_start) * 1000.0, 2)
+        return RetrievalStageOutput(
+            results=reranked,
+            fused_pool=hybrid_out.fused_pool,
+            stage_latencies_ms=stage_latencies,
+        )
+
+    def _retrieve(
+        query: str, limit: int, allowed_levels: Sequence[AccessLevel]
+    ) -> list[RetrievedChunk]:
+        if config_name == "dense_only":
+            return _dense_fn(query, limit, allowed_levels)
+        hybrid_out = hybrid_retrieve_with_stages(
+            query,
+            limit,
+            allowed_levels,
+            dense_fn=_dense_fn,
+            bm25_index=active_bm25,
+            candidate_k=cfg.hybrid_candidate_k,
+            rrf_k=cfg.rrf_k,
+        )
+        if not uses_rerank or active_reranker is None:
+            return hybrid_out.results
+        return active_reranker.rerank(
+            query,
+            hybrid_out.fused_pool,
+            top_k=limit,
+            max_candidates=cfg.rerank_candidates,
+        )
 
     return RAGPipeline(
         corpus_config=cfg,
         vector_store=store,
         llm=llm_client,
         retriever=_retrieve,
-        auth_context=auth_context,
+        auth_context=resolved_auth_context,
         top_k=top_k,
+        config_name=config_name,
+        query_rewriter=active_rewriter,
+        _stage_retriever=_stage_retrieve,
+        _default_retriever=_retrieve,
+        embed_model=(
+            getattr(store, "embed_model", "")
+            or (env_cfg.EMBED_MODEL if env_cfg is not None else "")
+        ),
+        rerank_model=active_reranker.model_name if active_reranker is not None else "",
     )
 
 

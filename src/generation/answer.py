@@ -48,6 +48,25 @@ class LLMGenerator(Protocol):
 
 
 RetrieverFn = Callable[[str, int, Sequence[AccessLevel]], list[RetrievedChunk]]
+QueryRewriterFn = Callable[[str, Sequence[dict[str, str]]], str]
+
+
+def _extract_dense_gate_score(retrieved: Sequence[RetrievedChunk]) -> float:
+    """Return max dense cosine similarity among retrieved candidates.
+
+    Hybrid and reranking pipelines keep ``dense_score`` in chunk metadata so the
+    cosine-calibrated refusal gate never reads BM25 or cross-encoder scores.
+    """
+    if not retrieved:
+        return 0.0
+    dense_scores: list[float] = []
+    for item in retrieved:
+        raw_dense = item.chunk.metadata.get("dense_score")
+        if raw_dense is not None:
+            dense_scores.append(float(raw_dense))
+        elif item.retriever == "dense":
+            dense_scores.append(float(item.score))
+    return max(dense_scores, default=0.0)
 
 
 def load_prompt_template(path: Path = DEFAULT_PROMPT_PATH) -> str:
@@ -166,6 +185,7 @@ def answer_question(
     *,
     corpus_config: CorpusConfig | None = None,
     retriever: RetrieverFn | None = None,
+    query_rewriter: QueryRewriterFn | None = None,
     llm: LLMGenerator | None = None,
     k: int = 5,
     prompt_path: Path = DEFAULT_PROMPT_PATH,
@@ -178,8 +198,13 @@ def answer_question(
     allowed_levels = cfg.roles[request.role]
     active_retriever = retriever if retriever is not None else dense_retrieve
 
-    retrieved = active_retriever(request.question, k, allowed_levels)
-    top_score = max((item.score for item in retrieved), default=0.0)
+    search_query = (
+        query_rewriter(request.question, request.history)
+        if query_rewriter is not None
+        else request.question
+    )
+    retrieved = active_retriever(search_query, k, allowed_levels)
+    top_score = _extract_dense_gate_score(retrieved)
     confidence = max(0.0, min(1.0, float(top_score)))
 
     if not retrieved or top_score < cfg.refusal_score_threshold:

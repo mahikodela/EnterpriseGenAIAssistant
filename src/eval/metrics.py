@@ -61,3 +61,12 @@ def recall_at_k(
         if any(_source_matches(ret, exp) for ret in top_k)
     )
     return matched / len(expected_sources)
+
+
+def candidate_recall_at_k(
+    candidate_sources: Sequence[str],
+    expected_sources: Sequence[str],
+    k: int = 20,
+) -> float:
+    """Compute recall of *expected_sources* inside the pre-rerank candidate pool."""
+    return recall_at_k(candidate_sources, expected_sources, k)

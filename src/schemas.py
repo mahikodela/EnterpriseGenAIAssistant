@@ -154,6 +154,7 @@ class GoldenItem(BaseModel):
     expected_sources: list[str] = Field(default_factory=list)
     reference_answer: str
     expect_refusal: bool | None = None
+    history: list[dict[str, str]] = Field(default_factory=list)
 
     @model_validator(mode="after")
     def set_default_expect_refusal(self) -> GoldenItem:
@@ -187,10 +188,12 @@ class EvalItemResult(BaseModel):
     hit_rate_at_5: float | None = Field(default=None, ge=0.0, le=1.0)
     mrr: float | None = Field(default=None, ge=0.0, le=1.0)
     recall_at_5: float | None = Field(default=None, ge=0.0, le=1.0)
+    candidate_recall_at_20: float | None = Field(default=None, ge=0.0, le=1.0)
     faithfulness: JudgeScore | None = None
     relevancy: JudgeScore | None = None
     refusal_accuracy: JudgeScore | None = None
     latency_ms: float = Field(ge=0.0)
+    stage_latencies_ms: dict[str, float] = Field(default_factory=dict)
     trace_id: str = ""
 
 
@@ -199,9 +202,12 @@ class CategorySummary(BaseModel):
 
     count: int = Field(ge=0)
     error_count: int = Field(default=0, ge=0)
+    retrieval_expected_count: int = Field(default=0, ge=0)
+    hit_count_at_5: int = Field(default=0, ge=0)
     hit_rate_at_5: float | None = None
     mrr: float | None = None
     recall_at_5: float | None = None
+    candidate_recall_at_20: float | None = None
     faithfulness: float | None = None
     relevancy: float | None = None
     refusal_accuracy: float | None = None
@@ -213,7 +219,10 @@ class EvalReport(BaseModel):
 
     config_name: str = Field(min_length=1)
     via_api: bool = False
+    retrieval_only: bool = False
     retrieval_metrics_computed: bool = True
+    embed_model: str = ""
+    rerank_model: str = ""
     created_at: str = Field(min_length=1)
     total_items: int = Field(ge=0)
     valid_items: int = Field(default=0, ge=0)
@@ -221,6 +230,7 @@ class EvalReport(BaseModel):
     stopped_early_reason: str | None = None
     p50_latency_ms: float = Field(ge=0.0)
     p95_latency_ms: float = Field(ge=0.0)
+    mean_stage_latencies_ms: dict[str, float] = Field(default_factory=dict)
     overall: CategorySummary
     by_category: dict[str, CategorySummary] = Field(default_factory=dict)
     items: list[EvalItemResult] = Field(default_factory=list)

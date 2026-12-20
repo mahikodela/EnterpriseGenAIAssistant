@@ -768,7 +768,168 @@ def test_golden_seed_and_prompt_files_present() -> None:
         "judge_relevancy.txt",
         "judge_refusal.txt",
         "gen_candidate_question.txt",
+        "rewrite_v1.txt",
     ):
         p = Path("prompts") / prompt_name
         assert p.is_file(), f"Missing prompt file: {p}"
         assert p.read_text(encoding="utf-8").strip()
+
+
+def test_retrieval_only_zero_llm_calls_candidate_recall_and_ablation_compare(
+    tmp_path: Path,
+) -> None:
+    from src.api.main import build_pipeline
+    from src.retrieval.bm25 import BM25Index
+    from src.retrieval.rerank import Reranker
+    from src.schemas import GoldenItem
+
+    corpus_cfg = CorpusConfig(
+        corpus_name="test_ablation",
+        raw_paths={"unstructured": [str(tmp_path)], "structured": [str(tmp_path)]},
+        folder_to_access_level={"onboarding": "public", "engineering": "internal"},
+        roles={"employee": ["public", "internal"]},
+        structured_sources=[],
+        refusal_score_threshold=0.55,
+        chunk_size=384,
+        chunk_overlap=48,
+        hybrid_candidate_k=10,
+        rrf_k=60,
+        rerank_candidates=10,
+        rerank_top_k=5,
+        demo_users=[{"username": "emp", "password": "Pw1", "role": "employee"}],
+    )
+
+    chunks = [
+        Chunk(
+            id=f"c{i}",
+            text=f"general onboarding text {i}" if i != 6 else "target parental leave policy days",
+            source=f"onboarding/doc{i}.md",
+            section="Sec",
+            doc_type="md",
+            access_level="public",
+            content_hash=f"h{i}",
+            metadata={"title": f"Doc {i}"},
+        )
+        for i in range(1, 8)
+    ]
+    chunks_path = tmp_path / "chunks.jsonl"
+    chunks_path.write_text("\n".join(c.model_dump_json() for c in chunks) + "\n", encoding="utf-8")
+    bm25 = BM25Index(chunks_path=chunks_path, cache_path=tmp_path / "bm25.pkl")
+
+    class _NoLLM:
+        def generate(self, *args: object, **kwargs: object) -> str:
+            raise AssertionError("LLM must never be called in --retrieval-only mode!")
+
+    class _FakeDenseStore:
+        embed_model = "fake-embed-model"
+
+        def query(
+            self, text: str, k: int, allowed_levels: Sequence[str]
+        ) -> list[RetrievedChunk]:
+            # Put expected chunk c6 at rank 6 in dense so hybrid puts it in fused_pool,
+            # while reranker promotes it into top 5.
+            ordered = [chunks[0], chunks[1], chunks[2], chunks[3], chunks[4], chunks[5]]
+            return [
+                RetrievedChunk(chunk=ch, score=0.80 - idx * 0.05, retriever="dense")
+                for idx, ch in enumerate(ordered)
+            ][:k]
+
+    golden_path = tmp_path / "golden.jsonl"
+    golden_items = [
+        GoldenItem(
+            id="g1",
+            category="factual",
+            question="unrelated query terms not in c6",
+            role="employee",
+            expected_sources=["onboarding/doc6.md"],
+            reference_answer="Target answer.",
+        ),
+        GoldenItem(
+            id="g2",
+            category="unanswerable",
+            question="capital of Atlantis?",
+            role="employee",
+            expected_sources=[],
+            reference_answer="Not covered.",
+            history=[{"role": "user", "content": "Follow up turn"}],
+        ),
+    ]
+    golden_path.write_text(
+        "\n".join(it.model_dump_json() for it in golden_items) + "\n", encoding="utf-8"
+    )
+
+    reranker = Reranker(
+        model_name="fake-reranker-model",
+        predict_fn=lambda pairs: [
+            10.0 if "target parental leave" in doc else 0.1 for _q, doc in pairs
+        ],
+    )
+    results_dir = tmp_path / "results"
+
+    p_hybrid = build_pipeline(
+        "hybrid",
+        corpus_config=corpus_cfg,
+        vector_store=_FakeDenseStore(),  # type: ignore[arg-type]
+        bm25_index=bm25,
+        llm=_NoLLM(),  # type: ignore[arg-type]
+        skip_auth=True,
+    )
+    rep_h, json_h, _ = run_evaluation(
+        config_name="hybrid",
+        retrieval_only=True,
+        corpus_config=corpus_cfg,
+        golden_path=golden_path,
+        results_dir=results_dir,
+        pipeline=p_hybrid,
+    )
+
+    p_rerank = build_pipeline(
+        "hybrid_rerank_rewrite",
+        corpus_config=corpus_cfg,
+        vector_store=_FakeDenseStore(),  # type: ignore[arg-type]
+        bm25_index=bm25,
+        reranker=reranker,
+        llm=_NoLLM(),  # type: ignore[arg-type]
+        skip_auth=True,
+    )
+    # skip_llm=True behavior check via build_pipeline without passing llm when retrieval_only
+    p_rerank_no_llm = build_pipeline(
+        "hybrid_rerank_rewrite",
+        corpus_config=corpus_cfg,
+        vector_store=_FakeDenseStore(),  # type: ignore[arg-type]
+        bm25_index=bm25,
+        reranker=reranker,
+        skip_llm=True,
+        skip_auth=True,
+    )
+    assert p_rerank.llm is not None
+    rep_r, json_r, _ = run_evaluation(
+        config_name="hybrid_rerank_rewrite",
+        retrieval_only=True,
+        corpus_config=corpus_cfg,
+        golden_path=golden_path,
+        results_dir=results_dir,
+        pipeline=p_rerank_no_llm,
+    )
+
+    assert rep_h.retrieval_only is True
+    assert rep_h.embed_model == "fake-embed-model"
+    assert rep_r.rerank_model == "fake-reranker-model"
+    assert rep_h.overall.candidate_recall_at_20 == pytest.approx(1.0)
+    assert rep_h.overall.hit_rate_at_5 == pytest.approx(0.0)
+    assert rep_r.overall.hit_rate_at_5 == pytest.approx(1.0)
+    assert rep_r.overall.candidate_recall_at_20 == pytest.approx(1.0)
+    assert {"rewrite", "dense", "bm25", "fusion", "rerank"}.issubset(
+        rep_r.mean_stage_latencies_ms.keys()
+    )
+
+    ablation_md = tmp_path / "ablation.md"
+    rendered = compare_reports([json_h, json_r], output_path=ablation_md)
+    assert ablation_md.is_file()
+    assert "### Hit@5" in rendered
+    assert "### Candidate Recall@20" in rendered
+    assert "1.000 (1/1)" in rendered
+    assert "0.000 (0/1)" in rendered
+    assert "fake-embed-model" in rendered
+    assert "fake-reranker-model" in rendered
+    assert "## Mean Per-Stage Latency (ms)" in rendered

@@ -55,3 +55,7 @@ summary_row_threshold: 50
 refusal_score_threshold: 0.55
 chunk_size: 384
 chunk_overlap: 48
+hybrid_candidate_k: 30
+rrf_k: 60
+rerank_candidates: 20
+rerank_top_k: 5

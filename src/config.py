@@ -149,6 +149,10 @@ class CorpusConfig(BaseModel):
     refusal_score_threshold: float = Field(ge=0.0, le=1.0)
     chunk_size: int = Field(gt=0)
     chunk_overlap: int = Field(ge=0)
+    hybrid_candidate_k: int = Field(default=30, gt=0)
+    rrf_k: int = Field(default=60, gt=0)
+    rerank_candidates: int = Field(default=20, gt=0)
+    rerank_top_k: int = Field(default=5, gt=0)
 
     @field_validator("corpus_name")
     @classmethod

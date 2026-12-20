@@ -1,0 +1,15 @@
+Rewrite the latest user follow-up question into a single clear, self-contained search query for an enterprise knowledge base, using the conversation history below only to resolve pronouns or omitted context.
+
+Rules:
+1. Do not answer the question.
+2. Preserve all exact identifiers, policy terms, numbers, or table names from the latest question.
+3. If the latest question is already self-contained, keep its meaning intact without adding unstated assumptions.
+4. Output ONLY a valid JSON object matching this exact schema:
+{"rewritten_question": "<standalone search query>"}
+
+Conversation History (most recent turns):
+<conversation_history>
+{history}
+</conversation_history>
+
+Latest User Question: {question}

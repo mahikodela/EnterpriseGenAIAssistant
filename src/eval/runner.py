@@ -16,10 +16,11 @@ from typing import Sequence
 import httpx
 
 from src.api.main import RAGPipeline, build_pipeline
-from src.config import CorpusConfig, PROJECT_ROOT, load_corpus_config
+from src.config import CorpusConfig, PROJECT_ROOT, get_env_config, load_corpus_config
 from src.eval.judge import DEFAULT_JUDGE_DELAY_SECONDS, JudgeClient
-from src.eval.metrics import MRR, hit_rate_at_k, recall_at_k
+from src.eval.metrics import MRR, candidate_recall_at_k, hit_rate_at_k, recall_at_k
 from src.generation.answer import (
+    _extract_dense_gate_score,
     answer_question,
     build_answer_prompt,
     parse_llm_json,
@@ -41,6 +42,7 @@ logger = logging.getLogger(__name__)
 
 DEFAULT_RESULTS_DIR: Path = PROJECT_ROOT / "eval_results"
 DEFAULT_CHUNKS_PATH: Path = PROJECT_ROOT / "data" / "processed" / "chunks.jsonl"
+DEFAULT_ABLATION_PATH: Path = PROJECT_ROOT / "docs" / "ablation.md"
 DEFAULT_API_BASE_URL: str = "http://localhost:8000"
 API_TIMEOUT_SECONDS: float = 180.0
 TOP_K: int = 5
@@ -196,11 +198,30 @@ def _summarize_group(
             and it.mrr is not None
             and it.recall_at_5 is not None
         ]
-        hr = _mean_or_none([float(it.hit_rate_at_5) for it in items_with_expected if it.hit_rate_at_5 is not None])
-        mrr_val = _mean_or_none([float(it.mrr) for it in items_with_expected if it.mrr is not None])
-        rec = _mean_or_none([float(it.recall_at_5) for it in items_with_expected if it.recall_at_5 is not None])
+        hr = _mean_or_none(
+            [float(it.hit_rate_at_5) for it in items_with_expected if it.hit_rate_at_5 is not None]
+        )
+        mrr_val = _mean_or_none(
+            [float(it.mrr) for it in items_with_expected if it.mrr is not None]
+        )
+        rec = _mean_or_none(
+            [float(it.recall_at_5) for it in items_with_expected if it.recall_at_5 is not None]
+        )
+        cand_rec = _mean_or_none(
+            [
+                float(it.candidate_recall_at_20)
+                for it in items_with_expected
+                if it.candidate_recall_at_20 is not None
+            ]
+        )
+        ret_expected_count = len(items_with_expected)
+        hit_count = sum(
+            1 for it in items_with_expected if it.hit_rate_at_5 is not None and it.hit_rate_at_5 >= 1.0
+        )
     else:
-        hr = mrr_val = rec = None
+        hr = mrr_val = rec = cand_rec = None
+        ret_expected_count = 0
+        hit_count = 0
 
     faith_scores = [it.faithfulness.score for it in valid_items if it.faithfulness is not None]
     rel_scores = [it.relevancy.score for it in valid_items if it.relevancy is not None]
@@ -211,9 +232,12 @@ def _summarize_group(
     return CategorySummary(
         count=count,
         error_count=error_count,
+        retrieval_expected_count=ret_expected_count,
+        hit_count_at_5=hit_count,
         hit_rate_at_5=hr,
         mrr=mrr_val,
         recall_at_5=rec,
+        candidate_recall_at_20=cand_rec,
         faithfulness=_mean_or_none(faith_scores),
         relevancy=_mean_or_none(rel_scores),
         refusal_accuracy=_mean_or_none(ref_acc_scores),
@@ -221,11 +245,26 @@ def _summarize_group(
     )
 
 
+def _compute_mean_stage_latencies(items: Sequence[EvalItemResult]) -> dict[str, float]:
+    buckets: dict[str, list[float]] = {}
+    for item in items:
+        for stage, latency in item.stage_latencies_ms.items():
+            buckets.setdefault(stage, []).append(float(latency))
+    return {
+        stage: round(sum(vals) / len(vals), 2)
+        for stage, vals in buckets.items()
+        if vals
+    }
+
+
 def build_eval_report(
     *,
     config_name: str,
     via_api: bool,
     items: Sequence[EvalItemResult],
+    retrieval_only: bool = False,
+    embed_model: str = "",
+    rerank_model: str = "",
     stopped_early_reason: str | None = None,
     created_at: str | None = None,
 ) -> EvalReport:
@@ -244,11 +283,15 @@ def build_eval_report(
         for cat, group in sorted(by_cat_groups.items())
     }
     overall = _summarize_group(items, retrieval_computed=retrieval_computed)
+    mean_stages = _compute_mean_stage_latencies(valid_items)
 
     return EvalReport(
         config_name=config_name,
         via_api=via_api,
+        retrieval_only=retrieval_only,
         retrieval_metrics_computed=retrieval_computed,
+        embed_model=embed_model,
+        rerank_model=rerank_model,
         created_at=created_at or datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
         total_items=len(items),
         valid_items=len(valid_items),
@@ -256,6 +299,7 @@ def build_eval_report(
         stopped_early_reason=stopped_early_reason,
         p50_latency_ms=round(_percentile(latencies, 50.0), 2),
         p95_latency_ms=round(_percentile(latencies, 95.0), 2),
+        mean_stage_latencies_ms=mean_stages,
         overall=overall,
         by_category=by_category,
         items=list(items),
@@ -268,15 +312,26 @@ def _fmt_metric(val: float | None) -> str:
 
 def render_summary_markdown(report: EvalReport) -> str:
     """Render an EvalReport as a readable Markdown summary table."""
-    mode_label = "via_api (POST /query)" if report.via_api else "in_process (build_pipeline)"
+    if report.via_api:
+        mode_label = "via_api (POST /query)"
+    elif report.retrieval_only:
+        mode_label = "retrieval_only (0 LLM calls)"
+    else:
+        mode_label = "in_process (build_pipeline)"
     lines = [
         f"# Evaluation Summary — `{report.config_name}`",
         "",
         f"- **Created (UTC):** {report.created_at}",
         f"- **Mode:** {mode_label}",
+        f"- **Models:** embed=`{report.embed_model or 'unknown'}`, rerank=`{report.rerank_model or 'none'}`",
         f"- **Total Items:** {report.total_items} (valid: {report.valid_items}, errors: {report.error_count})",
         f"- **Latency (p50 / p95):** {report.p50_latency_ms:.1f} ms / {report.p95_latency_ms:.1f} ms",
     ]
+    if report.mean_stage_latencies_ms:
+        stage_parts = ", ".join(
+            f"{stage}={ms:.1f} ms" for stage, ms in report.mean_stage_latencies_ms.items()
+        )
+        lines.append(f"- **Mean Stage Latencies:** {stage_parts}")
     if report.stopped_early_reason:
         lines.append(f"- **Stopped Early:** {report.stopped_early_reason}")
     if not report.retrieval_metrics_computed:
@@ -288,8 +343,8 @@ def render_summary_markdown(report: EvalReport) -> str:
     lines.extend(
         [
             "",
-            "| Category | N | Errors | Hit@5 | MRR | Recall@5 | Faithfulness | Relevancy | Refusal Acc | Refusal Rate |",
-            "| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |",
+            "| Category | N | Errors | Hit@5 | MRR | Recall@5 | CandRecall@20 | Faithfulness | Relevancy | Refusal Acc | Refusal Rate |",
+            "| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |",
         ]
     )
 
@@ -297,7 +352,8 @@ def render_summary_markdown(report: EvalReport) -> str:
         lines.append(
             f"| {cat} | {stats.count} | {stats.error_count} | "
             f"{_fmt_metric(stats.hit_rate_at_5)} | {_fmt_metric(stats.mrr)} | "
-            f"{_fmt_metric(stats.recall_at_5)} | {_fmt_metric(stats.faithfulness)} | "
+            f"{_fmt_metric(stats.recall_at_5)} | {_fmt_metric(stats.candidate_recall_at_20)} | "
+            f"{_fmt_metric(stats.faithfulness)} | "
             f"{_fmt_metric(stats.relevancy)} | {_fmt_metric(stats.refusal_accuracy)} | "
             f"{stats.refusal_rate:.3f} |"
         )
@@ -306,7 +362,8 @@ def render_summary_markdown(report: EvalReport) -> str:
     lines.append(
         f"| **OVERALL** | **{ov.count}** | **{ov.error_count}** | "
         f"**{_fmt_metric(ov.hit_rate_at_5)}** | **{_fmt_metric(ov.mrr)}** | "
-        f"**{_fmt_metric(ov.recall_at_5)}** | **{_fmt_metric(ov.faithfulness)}** | "
+        f"**{_fmt_metric(ov.recall_at_5)}** | **{_fmt_metric(ov.candidate_recall_at_20)}** | "
+        f"**{_fmt_metric(ov.faithfulness)}** | "
         f"**{_fmt_metric(ov.relevancy)}** | **{_fmt_metric(ov.refusal_accuracy)}** | "
         f"**{ov.refusal_rate:.3f}** |"
     )
@@ -483,14 +540,17 @@ def dry_run_evaluation(
     judge_cache_hits = 0
 
     for item in pending:
+        stage_out = active_pipeline.retrieve_with_stages(
+            item.question, role=item.role, history=item.history, k=TOP_K
+        )
+        retrieved = stage_out.results
         allowed_levels = active_pipeline.corpus_config.roles[item.role]
-        retrieved = active_pipeline.retriever(item.question, TOP_K, allowed_levels)
-        top_score = max((r.score for r in retrieved), default=0.0)
+        top_score = _extract_dense_gate_score(retrieved)
         if not retrieved or top_score < active_pipeline.corpus_config.refusal_score_threshold:
             pre_llm_refusals += 1
             continue
 
-        gen_prompt = build_answer_prompt(item.question, retrieved)
+        gen_prompt = build_answer_prompt(item.question, retrieved, history=item.history)
         is_gen_cached = isinstance(gen_llm, LLMClient) and gen_llm.is_cached(
             gen_prompt, model=gen_model
         )
@@ -585,6 +645,7 @@ def run_evaluation(
     ids_file: Path | None = None,
     resume: bool = False,
     via_api: bool = False,
+    retrieval_only: bool = False,
     max_llm_calls: int | None = None,
     judge_delay: float = DEFAULT_JUDGE_DELAY_SECONDS,
     base_url: str = DEFAULT_API_BASE_URL,
@@ -597,14 +658,21 @@ def run_evaluation(
     http_client: httpx.Client | None = None,
 ) -> tuple[EvalReport, Path, Path]:
     """Run sequential evaluation with error isolation, 3-error stop, budget, and resume."""
+    if via_api and retrieval_only:
+        raise ValueError("Cannot combine --via-api and --retrieval-only.")
+
     cfg = corpus_config if corpus_config is not None else load_corpus_config()
     resolved_golden = golden_path if golden_path is not None else cfg.golden_dir / "golden.jsonl"
     items = filter_golden_items(
         load_golden_items(resolved_golden), ids_file=ids_file, limit=limit
     )
 
-    chunks_by_id = load_chunks_index(chunks_path)
-    active_judge = judge if judge is not None else JudgeClient(delay_seconds=judge_delay)
+    chunks_by_id = {} if retrieval_only else load_chunks_index(chunks_path)
+    active_judge = (
+        None
+        if retrieval_only
+        else (judge if judge is not None else JudgeClient(delay_seconds=judge_delay))
+    )
 
     results_dir.mkdir(parents=True, exist_ok=True)
     partial_path: Path | None = _find_latest_partial(results_dir, config_name) if resume else None
@@ -633,11 +701,14 @@ def run_evaluation(
                 config_name=config_name,
                 corpus_config=cfg,
                 enable_model_fallbacks=False,
+                skip_llm=retrieval_only,
+                skip_auth=retrieval_only,
             )
         )
 
     gen_llm_obj = active_pipeline.llm if active_pipeline is not None else None
-    start_calls = _count_uncached_calls(gen_llm_obj, active_judge.llm)
+    judge_llm_obj = active_judge.llm if active_judge is not None else None
+    start_calls = _count_uncached_calls(gen_llm_obj, judge_llm_obj)
     consecutive_unavailable = 0
     stopped_reason: str | None = None
 
@@ -647,8 +718,8 @@ def run_evaluation(
                 if item.id in done_ok_ids:
                     continue
 
-                if max_llm_calls is not None:
-                    used = _count_uncached_calls(gen_llm_obj, active_judge.llm) - start_calls
+                if not retrieval_only and max_llm_calls is not None:
+                    used = _count_uncached_calls(gen_llm_obj, judge_llm_obj) - start_calls
                     if used >= max_llm_calls:
                         stopped_reason = (
                             f"Reached --max-llm-calls budget ({max_llm_calls}). "
@@ -657,24 +728,70 @@ def run_evaluation(
                         print(stopped_reason)
                         break
 
+                stage_latencies: dict[str, float] = {}
                 if via_api:
                     assert api_client is not None
                     response = api_client.query(item.question, item.role)
                     retrieved_sources: list[str] = []
-                    hr_val = mrr_val = rec_val = None
+                    hr_val = mrr_val = rec_val = cand_rec_val = None
+                elif retrieval_only:
+                    assert active_pipeline is not None
+                    stage_out = active_pipeline.retrieve_with_stages(
+                        item.question,
+                        role=item.role,
+                        history=item.history,
+                        k=TOP_K,
+                    )
+                    retrieved = stage_out.results
+                    retrieved_sources = [r.chunk.source for r in retrieved]
+                    pool_sources = [r.chunk.source for r in stage_out.fused_pool]
+                    stage_latencies = stage_out.stage_latencies_ms
+                    if not item.expect_refusal and item.expected_sources:
+                        hr_val = hit_rate_at_k(retrieved_sources, item.expected_sources, TOP_K)
+                        mrr_val = MRR(retrieved_sources, item.expected_sources)
+                        rec_val = recall_at_k(retrieved_sources, item.expected_sources, TOP_K)
+                        cand_rec_val = candidate_recall_at_k(
+                            pool_sources, item.expected_sources, 20
+                        )
+                    else:
+                        hr_val = mrr_val = rec_val = cand_rec_val = None
+                    response = AnswerResponse(
+                        answer="",
+                        citations=[],
+                        refused=False,
+                        refusal_reason=None,
+                        confidence=_extract_dense_gate_score(retrieved),
+                        trace_id="retrieval-only",
+                        latency_ms=round(sum(stage_latencies.values()), 2),
+                    )
                 else:
                     assert active_pipeline is not None
-                    allowed_levels = active_pipeline.corpus_config.roles[item.role]
-                    retrieved = active_pipeline.retriever(
-                        item.question, TOP_K, allowed_levels
+                    stage_out = active_pipeline.retrieve_with_stages(
+                        item.question,
+                        role=item.role,
+                        history=item.history,
+                        k=TOP_K,
                     )
+                    retrieved = stage_out.results
                     retrieved_sources = [r.chunk.source for r in retrieved]
-                    hr_val = hit_rate_at_k(retrieved_sources, item.expected_sources, TOP_K)
-                    mrr_val = MRR(retrieved_sources, item.expected_sources)
-                    rec_val = recall_at_k(retrieved_sources, item.expected_sources, TOP_K)
+                    pool_sources = [r.chunk.source for r in stage_out.fused_pool]
+                    stage_latencies = stage_out.stage_latencies_ms
+                    if not item.expect_refusal and item.expected_sources:
+                        hr_val = hit_rate_at_k(retrieved_sources, item.expected_sources, TOP_K)
+                        mrr_val = MRR(retrieved_sources, item.expected_sources)
+                        rec_val = recall_at_k(retrieved_sources, item.expected_sources, TOP_K)
+                        cand_rec_val = candidate_recall_at_k(
+                            pool_sources, item.expected_sources, 20
+                        )
+                    else:
+                        hr_val = mrr_val = rec_val = cand_rec_val = None
 
                     internal_req = QueryRequest.model_validate(
-                        {"question": item.question, "role": item.role},
+                        {
+                            "question": item.question,
+                            "role": item.role,
+                            "history": item.history,
+                        },
                         context={"corpus_config": active_pipeline.corpus_config},
                     )
                     response = answer_question(
@@ -686,13 +803,15 @@ def run_evaluation(
                     )
 
                 expect_refusal = bool(item.expect_refusal)
-                is_error = response.refusal_reason in ERROR_REFUSAL_REASONS
+                is_error = (not retrieval_only) and (response.refusal_reason in ERROR_REFUSAL_REASONS)
                 faithfulness: JudgeScore | None = None
                 relevancy: JudgeScore | None = None
                 refusal_acc: JudgeScore | None = None
 
-                if is_error:
-                    status: str = "error"
+                if retrieval_only:
+                    status: str = "ok"
+                elif is_error:
+                    status = "error"
                     if response.refusal_reason == "llm_unavailable":
                         consecutive_unavailable += 1
                     else:
@@ -706,6 +825,7 @@ def run_evaluation(
                         expect_refusal=expect_refusal,
                     )
                     if not response.refused:
+                        assert active_judge is not None
                         cited_full_texts = _resolve_cited_full_texts(
                             response.citations, chunks_by_id
                         )
@@ -721,7 +841,7 @@ def run_evaluation(
                         if (
                             max_llm_calls is not None
                             and not judge_cached
-                            and (_count_uncached_calls(gen_llm_obj, active_judge.llm) - start_calls)
+                            and (_count_uncached_calls(gen_llm_obj, judge_llm_obj) - start_calls)
                             >= max_llm_calls
                         ):
                             stopped_reason = (
@@ -765,10 +885,12 @@ def run_evaluation(
                     hit_rate_at_5=hr_val,
                     mrr=mrr_val,
                     recall_at_5=rec_val,
+                    candidate_recall_at_20=cand_rec_val,
                     faithfulness=faithfulness,
                     relevancy=relevancy,
                     refusal_accuracy=refusal_acc,
                     latency_ms=response.latency_ms,
+                    stage_latencies_ms=stage_latencies,
                     trace_id=response.trace_id,
                 )
                 partial_handle.write(result.model_dump_json() + "\n")
@@ -790,9 +912,30 @@ def run_evaluation(
             api_client.close()
 
     ordered_results = list(results_by_id.values())
+    try:
+        env_cfg = get_env_config()
+        default_embed = env_cfg.EMBED_MODEL
+        default_rerank = env_cfg.RERANK_MODEL
+    except ValueError:
+        default_embed = ""
+        default_rerank = ""
+
+    embed_model = (
+        active_pipeline.embed_model if active_pipeline and active_pipeline.embed_model else default_embed
+    )
+    if active_pipeline is not None:
+        rerank_model = active_pipeline.rerank_model
+    elif "rerank" in config_name:
+        rerank_model = default_rerank
+    else:
+        rerank_model = ""
+
     report = build_eval_report(
         config_name=config_name,
         via_api=via_api,
+        retrieval_only=retrieval_only,
+        embed_model=embed_model,
+        rerank_model=rerank_model,
         items=ordered_results,
         stopped_early_reason=stopped_reason,
     )
@@ -804,8 +947,91 @@ def run_evaluation(
     return report, json_path, summary_path
 
 
-def compare_reports(result_paths: Sequence[Path]) -> str:
-    """Render a side-by-side Markdown comparison table for two or more EvalReport JSON files."""
+def _row_labels(reports: Sequence[tuple[str, EvalReport]]) -> list[str]:
+    counts: dict[str, int] = {}
+    for _stem, rep in reports:
+        counts[rep.config_name] = counts.get(rep.config_name, 0) + 1
+    return [
+        rep.config_name if counts[rep.config_name] == 1 else f"{rep.config_name} ({stem})"
+        for stem, rep in reports
+    ]
+
+
+def _format_num(value: float) -> str:
+    if abs(value - round(value)) < 1e-6:
+        return str(int(round(value)))
+    return f"{value:.1f}"
+
+
+def _format_category_metric_cell(
+    rep: EvalReport,
+    category: str | None,
+    metric: str,
+) -> str:
+    stats = rep.overall if category is None else rep.by_category.get(category)
+    if stats is None:
+        return "N/A"
+
+    items = [
+        it
+        for it in rep.items
+        if it.status == "ok" and (category is None or it.category == category)
+    ]
+
+    if metric == "hit_rate_at_5":
+        if stats.hit_rate_at_5 is None or stats.retrieval_expected_count == 0:
+            return "N/A"
+        return f"{stats.hit_rate_at_5:.3f} ({stats.hit_count_at_5}/{stats.retrieval_expected_count})"
+
+    if metric == "mrr":
+        if stats.mrr is None or stats.retrieval_expected_count == 0:
+            return "N/A"
+        return f"{stats.mrr:.3f} (n={stats.retrieval_expected_count})"
+
+    if metric in ("recall_at_5", "candidate_recall_at_20"):
+        val = getattr(stats, metric)
+        if val is None or stats.retrieval_expected_count == 0:
+            return "N/A"
+        ret_items = [
+            it
+            for it in items
+            if it.expected_sources and getattr(it, metric) is not None
+        ]
+        if ret_items:
+            matched_hits = sum(
+                float(getattr(it, metric)) * len(it.expected_sources) for it in ret_items
+            )
+            total_exp = sum(len(it.expected_sources) for it in ret_items)
+            if total_exp > 0:
+                return f"{val:.3f} ({_format_num(matched_hits)}/{total_exp})"
+        hits_est = float(val) * stats.retrieval_expected_count
+        return f"{val:.3f} ({_format_num(hits_est)}/{stats.retrieval_expected_count})"
+
+    if metric in ("faithfulness", "relevancy"):
+        val = getattr(stats, metric)
+        if val is None:
+            return "N/A"
+        n_judged = sum(1 for it in items if getattr(it, metric) is not None)
+        return f"{val:.3f} (n={n_judged})" if n_judged else f"{val:.3f}"
+
+    if metric == "refusal_accuracy":
+        if stats.refusal_accuracy is None:
+            return "N/A"
+        ref_items = [it for it in items if it.refusal_accuracy is not None]
+        if ref_items:
+            correct = sum(1 for it in ref_items if it.refusal_accuracy and it.refusal_accuracy.score >= 1.0)
+            return f"{stats.refusal_accuracy:.3f} ({correct}/{len(ref_items)})"
+        return f"{stats.refusal_accuracy:.3f}"
+
+    return "N/A"
+
+
+def compare_reports(
+    result_paths: Sequence[Path],
+    *,
+    output_path: Path | None = None,
+) -> str:
+    """Render ablation comparison tables (overview, per-metric categories, latencies) and optionally write Markdown."""
     if len(result_paths) < 2:
         raise ValueError("compare requires at least two result JSON files.")
 
@@ -814,21 +1040,125 @@ def compare_reports(result_paths: Sequence[Path]) -> str:
         report = EvalReport.model_validate_json(path.read_text(encoding="utf-8"))
         reports.append((path.stem, report))
 
+    labels = _row_labels(reports)
+    categories = sorted(
+        {cat for _stem, rep in reports for cat in rep.by_category.keys()}
+    )
+
     lines = [
-        "| Run | Config | Mode | Valid | Errors | Hit@5 | MRR | Recall@5 | Faithfulness | Relevancy | Refusal Acc | p50 ms | p95 ms |",
-        "| --- | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |",
+        "# Retrieval & Pipeline Ablation",
+        "",
+        "| Run | Config | Mode | Valid | Errors | Hit@5 | MRR | Recall@5 | CandRecall@20 | Faithfulness | Relevancy | Refusal Acc | p50 ms | p95 ms |",
+        "| --- | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |",
     ]
-    for label, rep in reports:
+    for stem, rep in reports:
         ov = rep.overall
-        mode = "via_api" if rep.via_api else "in_process"
+        if rep.via_api:
+            mode = "via_api"
+        elif rep.retrieval_only:
+            mode = "retrieval_only"
+        else:
+            mode = "in_process"
         lines.append(
-            f"| {label} | {rep.config_name} | {mode} | {rep.valid_items} | {rep.error_count} | "
+            f"| {stem} | {rep.config_name} | {mode} | {rep.valid_items} | {rep.error_count} | "
             f"{_fmt_metric(ov.hit_rate_at_5)} | {_fmt_metric(ov.mrr)} | "
-            f"{_fmt_metric(ov.recall_at_5)} | {_fmt_metric(ov.faithfulness)} | "
-            f"{_fmt_metric(ov.relevancy)} | {_fmt_metric(ov.refusal_accuracy)} | "
-            f"{rep.p50_latency_ms:.1f} | {rep.p95_latency_ms:.1f} |"
+            f"{_fmt_metric(ov.recall_at_5)} | {_fmt_metric(ov.candidate_recall_at_20)} | "
+            f"{_fmt_metric(ov.faithfulness)} | {_fmt_metric(ov.relevancy)} | "
+            f"{_fmt_metric(ov.refusal_accuracy)} | {rep.p50_latency_ms:.1f} | {rep.p95_latency_ms:.1f} |"
         )
-    return "\n".join(lines)
+
+    lines.extend(
+        [
+            "",
+            "## Models",
+            "",
+            "| Config | Run | Embed Model | Rerank Model | Retrieval Only | Created (UTC) |",
+            "| --- | --- | --- | --- | --- | --- |",
+        ]
+    )
+    for label, (stem, rep) in zip(labels, reports):
+        lines.append(
+            f"| {label} | {stem} | `{rep.embed_model or 'unknown'}` | "
+            f"`{rep.rerank_model or 'none'}` | {rep.retrieval_only} | {rep.created_at} |"
+        )
+
+    metric_specs: list[tuple[str, str]] = [
+        ("hit_rate_at_5", "Hit@5"),
+        ("mrr", "MRR"),
+        ("recall_at_5", "Recall@5"),
+        ("candidate_recall_at_20", "Candidate Recall@20"),
+        ("faithfulness", "Faithfulness"),
+        ("relevancy", "Relevancy"),
+        ("refusal_accuracy", "Refusal Accuracy"),
+    ]
+
+    lines.extend(["", "## Per-Metric Category Breakdown"])
+    for metric_key, metric_title in metric_specs:
+        has_any = any(
+            getattr(rep.overall, metric_key) is not None
+            or any(getattr(cs, metric_key) is not None for cs in rep.by_category.values())
+            for _stem, rep in reports
+        )
+        if not has_any:
+            continue
+
+        active_cats = [
+            cat
+            for cat in categories
+            if any(
+                cat in rep.by_category and getattr(rep.by_category[cat], metric_key) is not None
+                for _stem, rep in reports
+            )
+        ]
+        cols = active_cats + ["OVERALL"]
+        lines.extend(
+            [
+                "",
+                f"### {metric_title}",
+                "",
+                "| Config | " + " | ".join(cols) + " |",
+                "| --- | " + " | ".join(["---:"] * len(cols)) + " |",
+            ]
+        )
+        for label, (_stem, rep) in zip(labels, reports):
+            cells = [_format_category_metric_cell(rep, cat, metric_key) for cat in active_cats]
+            cells.append(_format_category_metric_cell(rep, None, metric_key))
+            lines.append(f"| {label} | " + " | ".join(cells) + " |")
+
+    preferred_stage_order = ("rewrite", "dense", "bm25", "fusion", "rerank")
+    seen_stages = {
+        stage
+        for _stem, rep in reports
+        for stage in rep.mean_stage_latencies_ms.keys()
+    }
+    ordered_stages = [s for s in preferred_stage_order if s in seen_stages] + sorted(
+        s for s in seen_stages if s not in preferred_stage_order
+    )
+
+    lines.extend(
+        [
+            "",
+            "## Mean Per-Stage Latency (ms)",
+            "",
+            "| Config | " + " | ".join([*ordered_stages, "p50 Total", "p95 Total"]) + " |",
+            "| --- | " + " | ".join(["---:"] * (len(ordered_stages) + 2)) + " |",
+        ]
+    )
+    for label, (_stem, rep) in zip(labels, reports):
+        stage_cells = [
+            f"{rep.mean_stage_latencies_ms[s]:.2f}"
+            if s in rep.mean_stage_latencies_ms
+            else "-"
+            for s in ordered_stages
+        ]
+        stage_cells.extend([f"{rep.p50_latency_ms:.2f}", f"{rep.p95_latency_ms:.2f}"])
+        lines.append(f"| {label} | " + " | ".join(stage_cells) + " |")
+
+    markdown = "\n".join(lines) + "\n"
+    if output_path is not None:
+        output_path.parent.mkdir(parents=True, exist_ok=True)
+        output_path.write_text(markdown, encoding="utf-8")
+    return markdown
 
 
 def main(argv: Sequence[str] | None = None) -> int:
@@ -838,8 +1168,16 @@ def main(argv: Sequence[str] | None = None) -> int:
     if args_list and args_list[0] == "compare":
         cmp_parser = argparse.ArgumentParser(prog="python -m src.eval.runner compare")
         cmp_parser.add_argument("files", nargs="+", type=Path, help="Result JSON files to compare.")
+        cmp_parser.add_argument(
+            "--output",
+            type=Path,
+            default=DEFAULT_ABLATION_PATH,
+            help="Markdown file to write ablation tables (default: docs/ablation.md).",
+        )
         cmp_args = cmp_parser.parse_args(args_list[1:])
-        print(compare_reports(cmp_args.files))
+        output = compare_reports(cmp_args.files, output_path=cmp_args.output)
+        print(output)
+        print(f"Saved ablation report: {cmp_args.output}")
         return 0
 
     parser = argparse.ArgumentParser(prog="python -m src.eval.runner")
@@ -869,6 +1207,11 @@ def main(argv: Sequence[str] | None = None) -> int:
         "--dry-run",
         action="store_true",
         help="Estimate generation/judge LLM calls and cache hits without making any LLM calls.",
+    )
+    parser.add_argument(
+        "--retrieval-only",
+        action="store_true",
+        help="Run retrieval metrics and stage latencies only, making zero LLM calls.",
     )
     parser.add_argument(
         "--max-llm-calls",
@@ -927,6 +1270,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         ids_file=parsed.ids_file,
         resume=parsed.resume,
         via_api=parsed.via_api,
+        retrieval_only=parsed.retrieval_only,
         max_llm_calls=parsed.max_llm_calls,
         judge_delay=parsed.judge_delay,
         base_url=parsed.base_url,
