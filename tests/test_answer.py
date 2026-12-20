@@ -11,7 +11,7 @@ import pytest
 from src.config import CorpusConfig, RawPathsConfig
 from src.generation.answer import answer_question
 from src.retrieval.dense import retrieve as dense_retrieve
-from src.schemas import AccessLevel, Chunk, QueryRequest, RetrievedChunk
+from src.schemas import AccessLevel, AnswerResponse, Chunk, QueryRequest, RetrievedChunk
 from src.store.vectorstore import VectorStore
 
 
@@ -258,3 +258,127 @@ def test_citation_populates_chunk_id() -> None:
     )
     assert len(resp.citations) == 1
     assert resp.citations[0].chunk_id == "c1"
+
+
+class _FailingLLM:
+    def __init__(self, outcome: Exception | str) -> None:
+        self._outcome = outcome
+
+    def generate(
+        self,
+        prompt: str,
+        *,
+        model: str | None = None,
+        temperature: float = 0.0,
+        response_mime_type: str | None = None,
+        use_cache: bool = True,
+    ) -> str:
+        if isinstance(self._outcome, Exception):
+            raise self._outcome
+        return self._outcome
+
+
+class _SDKError(Exception):
+    def __init__(self, code: int, message: str) -> None:
+        super().__init__(message)
+        self.code = code
+
+
+@pytest.mark.parametrize(
+    ("outcome", "expected_reason", "expected_phrase"),
+    [
+        (
+            _SDKError(429, "429 RESOURCE_EXHAUSTED quota exceeded"),
+            "llm_unavailable",
+            "quota",
+        ),
+        (
+            _SDKError(404, "404 NOT_FOUND model unavailable"),
+            "llm_unavailable",
+            "unavailable",
+        ),
+        (
+            ValueError("LLM response blocked or empty (finish_reason=SAFETY)"),
+            "llm_unavailable",
+            "empty or blocked",
+        ),
+        (
+            "   ",
+            "llm_unavailable",
+            "empty or blocked",
+        ),
+        (
+            "not valid json {{{",
+            "invalid_llm_json",
+            "sufficient information",
+        ),
+    ],
+)
+def test_answer_handles_llm_failures_gracefully_without_crashing(
+    tmp_path: Path,
+    outcome: Exception | str,
+    expected_reason: str,
+    expected_phrase: str,
+) -> None:
+    from fastapi.testclient import TestClient
+    from src.api.main import build_pipeline, create_app
+    from src.config import DemoUserConfig
+
+    cfg = _make_corpus_config(threshold=0.20)
+    cfg = cfg.model_copy(
+        update={
+            "demo_users": [
+                DemoUserConfig(username="pub_u", password="Pub@123", role="public_only")
+            ]
+        }
+    )
+    req = QueryRequest.model_validate(
+        {"question": "How do buddies help?", "role": "public_only"},
+        context={"corpus_config": cfg},
+    )
+    resp = answer_question(
+        req,
+        corpus_config=cfg,
+        retriever=lambda q, k, lvls: _sample_retrieved("public", 0.90),
+        llm=_FailingLLM(outcome),
+    )
+    assert resp.refused is True
+    assert resp.refusal_reason == expected_reason
+    assert expected_phrase in resp.answer.lower()
+    assert resp.citations == []
+
+    # Verify FastAPI /query also returns structured AnswerResponse (never 500)
+    store = VectorStore(
+        persist_dir=tmp_path / "chroma",
+        collection_name="fail_mode_test",
+        embedder=_KeywordEmbedder(),
+        query_instruction="",
+    )
+    store.upsert(
+        [
+            Chunk(
+                id="c1",
+                text="Onboarding > Buddies\n\nOnboarding buddies help new hires.",
+                source="data/raw/unstructured/pub/buddies.md",
+                page=None,
+                section="Buddies",
+                doc_type="md",
+                access_level="public",
+                content_hash="h1",
+                metadata={"title": "Onboarding"},
+            )
+        ]
+    )
+    pipeline = build_pipeline(
+        corpus_config=cfg,
+        vector_store=store,
+        llm=_FailingLLM(outcome),
+        auth_db_path=tmp_path / "auth.db",
+        auth_secret="test-only-auth-secret-at-least-32-bytes-long",
+    )
+    client = TestClient(create_app(pipeline))
+    http_resp = client.post("/query", json={"question": "How do buddies help?"})
+    assert http_resp.status_code == 200
+    body = AnswerResponse.model_validate(http_resp.json())
+    assert body.refused is True
+    assert body.refusal_reason == expected_reason

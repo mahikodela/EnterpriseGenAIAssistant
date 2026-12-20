@@ -38,33 +38,46 @@ def reset_rate_limiter() -> None:
 
 
 def _is_retryable_error(exc: Exception) -> bool:
+    msg = str(exc)
+    upper = msg.upper()
+    # Daily Free Tier quota exhaustion will not recover within seconds; fail fast.
+    if "GENERATEREQUESTSPERDAY" in upper or "PERDAY" in upper:
+        return False
     for attr in ("code", "status_code"):
         val = getattr(exc, attr, None)
         if isinstance(val, int) and val in RETRYABLE_STATUS_CODES:
             return True
-    msg = str(exc).upper()
     return any(
-        marker in msg
+        marker in upper
         for marker in ("429", "503", "RESOURCE_EXHAUSTED", "UNAVAILABLE", "RATE LIMIT")
     )
 
 
 def _extract_response_text(response: Any) -> str:
     if isinstance(response, str):
+        if not response.strip():
+            raise ValueError("LLM response was empty")
         return response
     text = getattr(response, "text", None)
     if isinstance(text, str) and text.strip():
         return text
     candidates = getattr(response, "candidates", None) or []
     parts_out: list[str] = []
+    finish_reasons: list[str] = []
     for cand in candidates:
+        finish_reason = getattr(cand, "finish_reason", None)
+        if finish_reason is not None:
+            finish_reasons.append(str(finish_reason))
         content = getattr(cand, "content", None)
         for part in getattr(content, "parts", None) or []:
             part_text = getattr(part, "text", None)
             if isinstance(part_text, str):
                 parts_out.append(part_text)
-    if parts_out:
-        return "".join(parts_out)
+    combined = "".join(parts_out)
+    if combined.strip():
+        return combined
+    if finish_reasons:
+        raise ValueError(f"LLM response blocked or empty (finish_reason={finish_reasons[0]})")
     raise ValueError("LLM response contained no text content")
 
 

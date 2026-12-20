@@ -136,6 +136,31 @@ def _strip_invalid_inline_citations(answer_text: str, valid_indices: set[int]) -
     return _INLINE_CITE_RE.sub(_keep_or_drop, answer_text).strip()
 
 
+def _classify_llm_failure(exc: Exception) -> tuple[str, str]:
+    """Map an LLM SDK/transport/empty-response exception to a safe user refusal."""
+    code = getattr(exc, "code", None) or getattr(exc, "status_code", None)
+    upper = str(exc).upper()
+    if code == 429 or "429" in upper or "RESOURCE_EXHAUSTED" in upper or "QUOTA" in upper:
+        return (
+            "llm_unavailable",
+            "The language model quota or rate limit was exceeded. Please try again later.",
+        )
+    if code == 404 or "404" in upper or "NOT_FOUND" in upper:
+        return (
+            "llm_unavailable",
+            "The configured language model is unavailable or could not be found.",
+        )
+    if "BLOCKED" in upper or "EMPTY" in upper or "NO TEXT CONTENT" in upper:
+        return (
+            "llm_unavailable",
+            "The language model returned an empty or blocked response. Please try again.",
+        )
+    return (
+        "llm_unavailable",
+        "The language model service is temporarily unavailable. Please try again later.",
+    )
+
+
 def answer_question(
     request: QueryRequest,
     *,
@@ -184,7 +209,36 @@ def answer_question(
         history=request.history,
         template_path=prompt_path,
     )
-    raw_output = llm.generate(prompt, response_mime_type="application/json")
+    try:
+        raw_output = llm.generate(prompt, response_mime_type="application/json")
+    except Exception as exc:  # noqa: BLE001 — return structured refusal instead of HTTP 500
+        reason, user_msg = _classify_llm_failure(exc)
+        logger.warning(
+            "LLM generation failed (trace_id=%s, error_type=%s, reason=%s)",
+            active_trace,
+            type(exc).__name__,
+            reason,
+        )
+        return AnswerResponse(
+            answer=user_msg,
+            citations=[],
+            refused=True,
+            refusal_reason=reason,
+            confidence=confidence,
+            trace_id=active_trace,
+            latency_ms=round((time.perf_counter() - start) * 1000.0, 2),
+        )
+
+    if not isinstance(raw_output, str) or not raw_output.strip():
+        return AnswerResponse(
+            answer="The language model returned an empty or blocked response. Please try again.",
+            citations=[],
+            refused=True,
+            refusal_reason="llm_unavailable",
+            confidence=confidence,
+            trace_id=active_trace,
+            latency_ms=round((time.perf_counter() - start) * 1000.0, 2),
+        )
 
     try:
         payload = parse_llm_json(raw_output)

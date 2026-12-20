@@ -126,3 +126,46 @@ def test_llm_global_rpm_throttle(tmp_path: Path) -> None:
     assert client.generate("p3", use_cache=False) == "r3"
     assert len(sleeps) == 1
     assert sleeps[0] == pytest.approx(60.0)
+
+
+def test_llm_fails_fast_on_daily_quota_and_rejects_empty_or_blocked_responses(
+    tmp_path: Path,
+) -> None:
+    reset_rate_limiter()
+    sleeps: list[float] = []
+    quota_sdk, quota_models = _make_fake_sdk(
+        [
+            _RateLimitError(
+                429,
+                "429 RESOURCE_EXHAUSTED GenerateRequestsPerDayPerProjectPerModel-FreeTier",
+            )
+        ]
+    )
+    quota_client = LLMClient(
+        api_key="test-key",
+        model="model-a",
+        cache_dir=tmp_path / "llm_cache",
+        client=quota_sdk,
+        sleep_fn=sleeps.append,
+    )
+    with pytest.raises(_RateLimitError):
+        quota_client.generate("Daily quota test", use_cache=False)
+    assert len(quota_models.calls) == 1
+    assert sleeps == []
+
+    # Blocked/empty response raises ValueError without caching
+    class _BlockedModels:
+        def generate_content(self, *, model: str, contents: str, config: object) -> object:
+            return SimpleNamespace(
+                text=None,
+                candidates=[SimpleNamespace(finish_reason="SAFETY", content=None)],
+            )
+
+    blocked_client = LLMClient(
+        api_key="test-key",
+        model="model-a",
+        cache_dir=tmp_path / "llm_cache",
+        client=SimpleNamespace(models=_BlockedModels()),
+    )
+    with pytest.raises(ValueError, match="blocked or empty"):
+        blocked_client.generate("Blocked prompt")
