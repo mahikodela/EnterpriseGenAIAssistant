@@ -11,9 +11,11 @@ import streamlit as st
 
 from ui.shared import (
     API_BASE_URL,
+    IDENTITY_CHANGE_NOTICE,
     clear_auth_state,
     render_citation_card,
     render_refusal_banner,
+    reset_chat_for_identity_change,
     submit_feedback,
     submit_query,
 )
@@ -105,6 +107,10 @@ def render_chat_page() -> None:
     st.title("Knowledge Assistant")
     st.caption("Grounded answers from the company knowledge base.")
 
+    identity_notice = st.session_state.pop("identity_change_notice", None)
+    if identity_notice:
+        st.info(str(identity_notice))
+
     backend_error = st.session_state.get("backend_error")
     with st.sidebar:
         if st.button("Clear conversation"):
@@ -147,7 +153,10 @@ def render_chat_page() -> None:
             except httpx.HTTPStatusError as exc:
                 if exc.response.status_code == 401 and st.session_state.get("auth_token"):
                     clear_auth_state()
+                    reset_chat_for_identity_change()
+                    st.session_state["active_identity"] = None
                     st.error("Session expired. Please log in again.")
+                    st.info(IDENTITY_CHANGE_NOTICE)
                 elif exc.response.status_code == 429:
                     st.error("Too many requests. Please wait and try again.")
                 else:

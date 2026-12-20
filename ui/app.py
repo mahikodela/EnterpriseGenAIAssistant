@@ -17,14 +17,47 @@ if str(PROJECT_ROOT) not in sys.path:
 
 from ui.shared import (
     API_BASE_URL,
+    IDENTITY_CHANGE_NOTICE,
     clear_auth_state,
     fetch_auth_me,
     inject_cream_theme,
     login_user,
+    reset_chat_for_identity_change,
     warm_up_backend,
 )
 from ui.views.chat import render_chat_page
 from ui.views.dashboard import render_dashboard_page
+
+
+def _identity_tuple(me_info: dict[str, Any] | None) -> tuple[str, str] | None:
+    if not me_info:
+        return None
+    username = str(me_info.get("username") or "").strip()
+    role = str(me_info.get("role") or "").strip()
+    if not username and not role:
+        return None
+    return (username, role)
+
+
+def _sync_identity_state(me_info: dict[str, Any] | None) -> bool:
+    """Compare previous (username, role) in session_state with me_info; reset chat on change."""
+    new_identity = _identity_tuple(me_info)
+    if new_identity is None:
+        return False
+    prev_identity = st.session_state.get("active_identity")
+    if prev_identity is None:
+        prev_username = st.session_state.get("auth_username")
+        prev_role = st.session_state.get("auth_role")
+        if prev_username is not None or prev_role is not None:
+            prev_identity = (str(prev_username or "").strip(), str(prev_role or "").strip())
+
+    if prev_identity is not None and prev_identity != new_identity:
+        reset_chat_for_identity_change()
+        st.session_state["active_identity"] = new_identity
+        return True
+
+    st.session_state["active_identity"] = new_identity
+    return False
 
 
 def _render_sidebar_auth(
@@ -46,6 +79,9 @@ def _render_sidebar_auth(
             )
             if st.button("Logout"):
                 clear_auth_state()
+                reset_chat_for_identity_change()
+                st.session_state["active_identity"] = None
+                st.session_state["identity_change_notice"] = IDENTITY_CHANGE_NOTICE
                 st.rerun()
         else:
             guest_role = html.escape(str(me_info["role"])) if me_info else "guest"
@@ -83,6 +119,12 @@ def _render_sidebar_auth(
                         st.session_state.auth_token = token_data["access_token"]
                         st.session_state.auth_username = token_data["username"]
                         st.session_state.auth_role = token_data["role"]
+                        reset_chat_for_identity_change()
+                        st.session_state["active_identity"] = (
+                            str(token_data.get("username") or "").strip(),
+                            str(token_data.get("role") or "").strip(),
+                        )
+                        st.session_state["identity_change_notice"] = IDENTITY_CHANGE_NOTICE
                         st.rerun()
         st.divider()
 
@@ -96,6 +138,12 @@ def main() -> None:
         st.session_state.session_id = str(uuid.uuid4())
     if "messages" not in st.session_state:
         st.session_state.messages = []
+    if "cached_answers" not in st.session_state:
+        st.session_state.cached_answers = {}
+    if "feedback_by_trace" not in st.session_state:
+        st.session_state.feedback_by_trace = {}
+    if "rewrite_history" not in st.session_state:
+        st.session_state.rewrite_history = []
     if "auth_token" not in st.session_state:
         clear_auth_state()
 
@@ -112,11 +160,16 @@ def main() -> None:
             try:
                 me_info = fetch_auth_me(API_BASE_URL, None)
             except Exception as inner_exc:  # noqa: BLE001
+                reset_chat_for_identity_change()
+                st.session_state["active_identity"] = None
                 backend_error = f"Unable to connect to API at {API_BASE_URL}: {inner_exc}"
         else:
             backend_error = f"API error ({exc.response.status_code}): {exc.response.text}"
     except Exception as exc:  # noqa: BLE001
         backend_error = f"Unable to connect to API at {API_BASE_URL}: {exc}"
+
+    if me_info is not None:
+        _sync_identity_state(me_info)
 
     st.session_state.backend_error = backend_error
     can_view_dashboard = bool(me_info and me_info.get("can_view_dashboard"))

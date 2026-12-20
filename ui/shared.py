@@ -5,6 +5,7 @@ from __future__ import annotations
 import html
 import os
 from typing import Any
+import uuid
 
 import httpx
 import streamlit as st
@@ -12,6 +13,7 @@ import streamlit as st
 API_BASE_URL: str = os.getenv("API_BASE_URL", "http://localhost:8000").rstrip("/")
 API_TIMEOUT: httpx.Timeout = httpx.Timeout(timeout=180.0, connect=10.0)
 QUERY_TIMEOUT_SECONDS: float = 180.0
+IDENTITY_CHANGE_NOTICE: str = "Chat cleared because your access level changed."
 
 _THEME_CSS = """
 <style>
@@ -162,6 +164,19 @@ def clear_auth_state() -> None:
     st.session_state.auth_username = None
     st.session_state.auth_role = None
     st.session_state.can_view_dashboard = False
+
+
+def reset_chat_for_identity_change() -> str:
+    """Clear chat state, cached answers, feedback, and rewrite history; rotate session_id."""
+    st.session_state["messages"] = []
+    st.session_state["cached_answers"] = {}
+    st.session_state["feedback_by_trace"] = {}
+    st.session_state["rewrite_history"] = []
+    st.session_state.pop("history", None)
+    new_session_id = str(uuid.uuid4())
+    st.session_state["session_id"] = new_session_id
+    st.session_state["identity_change_notice"] = IDENTITY_CHANGE_NOTICE
+    return new_session_id
 
 
 def render_citation_card(cite: dict[str, Any]) -> None:
